@@ -120,7 +120,7 @@ export function createAuthMiddleware(
     // buffer up to the parser limit inside express.json before the 413
     // (bounded per request, no pre-auth rejection), and there is no
     // concurrency cap here. Full pre-auth bounding lives in the hosted
-    // router's webhook path (stripe.ts, #328 item 4) — the tenant data plane
+    // router's webhook path (#328 item 4) — the tenant data plane
     // trusts its bearer (self-hosted threat model) or sits behind the
     // provider's edge (hosted).
     if (contentLengthCap !== null) {
@@ -138,17 +138,8 @@ export function createAuthMiddleware(
     // client-side (URL ?token= handoff or in-page prompt) and sends it as a
     // normal Authorization header on its data fetches.
     if (req.method === "GET" && req.path === "/viz") return next();
-    // The /identity/ui page SHELL is public for the same reason as /viz: a
-    // self-contained static editor page, no data and no secrets (it ships
-    // verbatim in the npm tarball). The standing-identity DATA it edits comes
-    // from GET/PUT /identity, which stay bearer-only (localhost bypass) like
-    // every other data route; the page collects the token client-side and
-    // sends it as a normal Authorization header on its /identity fetches.
-    // #264 backcompat: the legacy /context/ui URL is also exempted (the alias
-    // route serves the same shell).
-    if (req.method === "GET" && (req.path === "/identity/ui" || req.path === "/context/ui")) return next();
-    // The /dashboard page SHELL is public for the same reason as /viz and
-    // /context/ui: a self-contained view-only analytics page, no data and no
+    // The /dashboard page SHELL is public for the same reason as /viz: a
+    // self-contained view-only analytics page, no data and no
     // secrets (it ships verbatim in the npm tarball). All metric data comes
     // from GET /dashboard/data, which stays bearer-only (localhost bypass) like
     // every other data route; the page collects the token client-side and
@@ -237,66 +228,14 @@ export function vizHandler(): express.RequestHandler {
 }
 
 // ---------------------------------------------------------------------------
-// Identity layer editor page (/identity/ui, 0.12 — spec 2026-07-12 §5; renamed
-// from /context/ui in 0.18 #264)
-// ---------------------------------------------------------------------------
-
-/**
- * Resolve the on-disk path of the identity-layer editor page. Throws (fail
- * explicitly) when the asset is missing — same contract as resolveVizHtmlPath.
- * assets/ sits next to both dist/ (dist/viz.js → ../assets/) and src/
- * (src/viz.ts → ../assets/ under tsx), so one sibling candidate covers both.
- */
-export function resolveIdentityHtmlPath(): string {
-  const candidates = [join(__dirname, "..", "assets", "identity.html")];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  throw new Error(
-    `identity.html asset not found — looked in: ${candidates.join(", ")}. ` +
-    `The package install is incomplete (assets/ missing).`
-  );
-}
-
-/** Read the identity editor page. Read at request time so a reinstall is live. */
-export function readIdentityHtml(): string {
-  return readFileSync(resolveIdentityHtmlPath(), "utf-8");
-}
-
-/**
- * Express handler for GET /identity/ui — the PRIMARY edit surface for the
- * standing identity layer. 503 with the usual {error} shape when the asset
- * cannot be read, exactly like vizHandler. Also serves the legacy
- * /context/ui URL (#264 backcompat).
- */
-export function identityUiHandler(): express.RequestHandler {
-  return (_req, res) => {
-    try {
-      res.type("html").send(readIdentityHtml());
-    } catch (err) {
-      // /identity/ui is a PUBLIC, UNAUTHENTICATED route (#253) — same
-      // sanitisation as vizHandler: log detail server-side only.
-      const detail = err instanceof Error ? (err.stack ?? `${err.name}: ${err.message}`) : String(err);
-      console.error(`[hicortex] /identity/ui: ${detail}`);
-      res.status(503).json({ error: "Asset unavailable" });
-    }
-  };
-}
-
-/** Backcompat aliases (#264). */
-export const resolveContextHtmlPath = resolveIdentityHtmlPath;
-export const readContextHtml = readIdentityHtml;
-export const contextUiHandler = identityUiHandler;
-
-// ---------------------------------------------------------------------------
 // Dashboard page (/dashboard, #224 — view-only memory analytics)
 // ---------------------------------------------------------------------------
 
 /**
  * Resolve the on-disk path of the dashboard page. Throws (fail explicitly)
- * when the asset is missing — same contract as resolveVizHtmlPath and
- * resolveIdentityHtmlPath. assets/ sits next to both dist/ and src/ (the
- * sibling layout the other resolvers rely on).
+ * when the asset is missing — same contract as resolveVizHtmlPath. assets/
+ * sits next to both dist/ and src/ (the sibling layout the other resolvers
+ * rely on).
  */
 export function resolveDashboardHtmlPath(): string {
   const candidates = [join(__dirname, "..", "assets", "dashboard.html")];
@@ -317,8 +256,10 @@ export function readDashboardHtml(): string {
 /**
  * Express handler for GET /dashboard — the view-only analytics page (#224).
  * 503 with the usual {error} shape when the asset cannot be read, exactly like
- * vizHandler and identityUiHandler. The page SHELL is public (exempted in
- * createAuthMiddleware); all data comes from GET /dashboard/data (bearer-only).
+ * vizHandler. The page SHELL is public (exempted in createAuthMiddleware); all
+ * data comes from GET /dashboard/data (bearer-only). The identity layer's edit
+ * surface lives INSIDE this page (the Customization drawer, #653/#659) — the
+ * standalone editor page was removed in #659.
  */
 export function dashboardHandler(): express.RequestHandler {
   return (_req, res) => {

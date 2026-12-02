@@ -19,7 +19,9 @@
  * Scope: every LIVE (non-absorbed) memory, rowid-ascending. A row's
  * corroboration_count survives untouched; base_strength is re-judged (that
  * is D1's explicit trade: one rubric for all rows, the previously-validated
- * ORDERING is re-derived rather than mapped).
+ * ORDERING is re-derived rather than mapped). #668: rows of ARCHIVED spaces
+ * are out of scope in BOTH cursor queries (frozen — never re-judged; skipped
+ * by the advancing cursor, never held by it).
  */
 
 import { readFileSync } from "node:fs";
@@ -38,6 +40,7 @@ import { resolveLlmPair } from "./classification.js";
 import { DEFAULT_BACKUP_RETENTION, pruneBackupArtifacts } from "./backup.js";
 import { readNonNegativeConfig } from "./config-read.js";
 import { IMPORTANCE_CEILING } from "./calibration.js";
+import { resolveSpaces, archivedSpaceIds } from "./spaces.js";
 
 const HICORTEX_HOME = hicortexHome();
 
@@ -135,24 +138,44 @@ interface LiveRow {
   base_strength: number;
 }
 
-function fetchChunk(db: Database.Database, cursor: number, limit: number): LiveRow[] {
+/**
+ * #668 — the archived-space exclusion for BOTH coupled cursor queries below.
+ * ONE implementation so `fetchChunk` (the preview, the chunk and the scoring)
+ * and `countRemaining` (the reported remaining + the progress log) can never
+ * disagree: an ARCHIVED space's rows are out of the rescore scope — skipped
+ * by the advancing cursor (not HELD by it: a held row would strand the
+ * command at the first archived row on every run, since the archived space
+ * has no client by design). Empty ids → no clause (every pre-#668 run).
+ * The stamp is normalized in SQL exactly as spaceOf (NULL-safe).
+ */
+function archivedClause(archivedIds: readonly string[]): { sql: string; params: string[] } {
+  if (archivedIds.length === 0) return { sql: "", params: [] };
+  return {
+    sql: ` AND COALESCE(NULLIF(privacy, ''), 'standard') NOT IN (${archivedIds.map(() => "?").join(", ")})`,
+    params: [...archivedIds],
+  };
+}
+
+function fetchChunk(db: Database.Database, cursor: number, limit: number, archivedIds: readonly string[] = []): LiveRow[] {
+  const excl = archivedClause(archivedIds);
   return db
     .prepare(
       `SELECT rowid AS __rowid, id, base_strength FROM memories
-       WHERE rowid > ? AND COALESCE(status, '') != 'absorbed'
+       WHERE rowid > ? AND COALESCE(status, '') != 'absorbed'${excl.sql}
        ORDER BY rowid ASC LIMIT ?`
     )
-    .all(cursor, limit) as LiveRow[];
+    .all(cursor, ...excl.params, limit) as LiveRow[];
 }
 
-function countRemaining(db: Database.Database, cursor: number): number {
+function countRemaining(db: Database.Database, cursor: number, archivedIds: readonly string[] = []): number {
+  const excl = archivedClause(archivedIds);
   return (
     db
       .prepare(
         `SELECT COUNT(*) AS n FROM memories
-         WHERE rowid > ? AND COALESCE(status, '') != 'absorbed'`
+         WHERE rowid > ? AND COALESCE(status, '') != 'absorbed'${excl.sql}`
       )
-      .get(cursor) as { n: number }
+      .get(cursor, ...excl.params) as { n: number }
   ).n;
 }
 
@@ -205,6 +228,9 @@ export async function runRescoreImportance(
 
   const config = options.config !== undefined ? options.config : readConfig(stateDir);
 
+  // #668: the ARCHIVED set, from the SAME config the command already reads —
+  // threaded into every cursor query (the one archivedClause above).
+  const archivedIds = [...archivedSpaceIds(resolveSpaces(config ?? null).spaces)];
   // Server-mode only — client installs have no local DB (classify-domains).
   if (config?.mode === "client") {
     throw new Error(
@@ -240,11 +266,11 @@ export async function runRescoreImportance(
 
   try {
     let cursor = options.reset ? 0 : (loadState(stateDir).rescoreImportanceCursor ?? 0);
-    const remaining = countRemaining(db, cursor);
+    const remaining = countRemaining(db, cursor, archivedIds);
     const plannedCalls = Math.ceil(Math.min(remaining, batchSize) / LLM_SLICE);
 
     // Current distribution preview over the REMAINING rows (what is queued).
-    const remainingRows = fetchChunk(db, cursor, Number.MAX_SAFE_INTEGER);
+    const remainingRows = fetchChunk(db, cursor, Number.MAX_SAFE_INTEGER, archivedIds);
     const currentDistribution = distributionPreview(
       remainingRows.map((r) => r.base_strength ?? 0.5)
     );
@@ -280,7 +306,7 @@ export async function runRescoreImportance(
     const backupPath = await takePreRescoreBackup(db, stateDir, config);
     console.log(`[hicortex] rescore-importance backup written: ${backupPath}`);
 
-    const chunk = fetchChunk(db, cursor, batchSize);
+    const chunk = fetchChunk(db, cursor, batchSize, archivedIds);
     const before = distributionPreview(chunk.map((r) => r.base_strength ?? 0.5));
 
     let rescored = 0;
@@ -353,7 +379,7 @@ export async function runRescoreImportance(
       if ((i / LLM_SLICE) % 25 === 0) {
         console.log(
           `[hicortex]   ${rescored} rows re-judged (cursor ${committedRowid}, ` +
-            `${countRemaining(db, committedRowid)} remaining)`
+            `${countRemaining(db, committedRowid, archivedIds)} remaining)`
         );
       }
     }
@@ -374,14 +400,14 @@ export async function runRescoreImportance(
     console.log(
       `[hicortex] rescore-importance ${aborted ? "ABORTED" : "chunk complete"}: ` +
         `${rescored} re-judged, ${failed} failed, ${calls} calls, cursor ${cursor}, ` +
-        `${countRemaining(db, cursor)} remaining`
+        `${countRemaining(db, cursor, archivedIds)} remaining`
     );
     console.log(`[hicortex]   re-judged rows — ${afterLog("before", before)}`);
     console.log(`[hicortex]   re-judged rows — ${afterLog("after ", after)}`);
 
     return {
       dryRun: false,
-      remaining: countRemaining(db, cursor),
+      remaining: countRemaining(db, cursor, archivedIds),
       rescored,
       failed,
       calls,

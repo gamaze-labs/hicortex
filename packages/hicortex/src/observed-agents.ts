@@ -8,21 +8,22 @@
  * dashboard, so the operator could not assign it to a space exactly when the
  * "what is this new folder?" question first arises. First-prompt discovery
  * closes that gap: the ONE seam every gated read already calls
- * (requesterVisibleSpaces in mcp-server.ts) records the sanitized `agent`
- * param, and the dashboard's spaces block (AC-10/AC-12) lists every observed
- * agent that is in no space's members as UNASSIGNED.
+ * (requesterVisibleSpaces in mcp-server.ts) records the normalized `agent`
+ * param (#661: one `<harness>/` qualifier stripped, then sanitized — the
+ * agent, never the harness), and the dashboard's spaces block (AC-10/AC-12)
+ * lists every observed agent that is in no space's members as UNASSIGNED.
  *
  * Storage-style module (the db.ts/storage.ts layout): recordObservedAgent is
  * the raw upsert (throws on store errors like any storage fn);
  * recordObservedAgentSighting is the fail-soft READ-seam wrapper — a store
  * hiccup must never break the read itself (the sighting is advisory metadata,
- * not a gate input), so it sanitizes, swallows store errors with ONE
- * lifetime warn, and hands back the sanitized id so the caller resolves
+ * not a gate input), so it normalizes, swallows store errors with ONE
+ * lifetime warn, and hands back the normalized id so the caller resolves
  * membership from the SAME value it recorded.
  */
 
 import type Database from "better-sqlite3";
-import { sanitizeAgentId } from "./identity-store.js";
+import { normalizeAgentId } from "./identity-store.js";
 
 /** One observed workspace/agent: firstSeen is its discovery time (never
  *  rewritten), lastSeen its most recent gated read (the dashboard's
@@ -68,17 +69,21 @@ let warnedStoreFailure = false;
 
 /**
  * The read-seam wrapper requesterVisibleSpaces calls on every gated read:
- * sanitize the raw `agent` (the ?agent=/body agent namespace — invalid or
- * absent records nothing), upsert it, and return the sanitized id for the
- * caller's membership resolution. Fail-soft by design: the observed-agents
- * store is advisory (first-prompt discovery), so a store hiccup logs ONE
- * lifetime warn and never breaks the read that triggered it.
+ * normalize the raw `agent` (#661 — normalizeAgentId: strips one `<harness>/`
+ * qualifier, then sanitizes; the ?agent=/body agent namespace — invalid or
+ * absent records nothing), upsert it, and return the normalized id for the
+ * caller's membership resolution. A qualified `?agent=hermes/atlas` lands
+ * BARE in the store, in the same namespace the membership it is resolved
+ * from — so the Unassigned lane and the assign picker name the agent, not the
+ * harness row. Fail-soft by design: the observed-agents store is advisory
+ * (first-prompt discovery), so a store hiccup logs ONE lifetime warn and
+ * never breaks the read that triggered it.
  */
 export function recordObservedAgentSighting(
   db: Database.Database,
   rawAgent: unknown,
 ): string | null {
-  const id = typeof rawAgent === "string" && rawAgent ? sanitizeAgentId(rawAgent) : null;
+  const id = normalizeAgentId(rawAgent);
   if (!id) return null;
   try {
     recordObservedAgent(db, id);

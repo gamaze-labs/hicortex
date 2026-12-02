@@ -121,6 +121,48 @@ export function sanitizeAgentId(raw: string): string | null {
   return isValidSectionName(cleaned) ? cleaned : null;
 }
 
+/**
+ * The bare half of a single-qualified wire id (`<harness>/<bare>`), else the
+ * input unchanged. "Single-qualified" = exactly one `/` with both halves
+ * non-empty; `/atlas`, `hermes/` and `a/b/c` are not that form and come back
+ * as-is so the caller can decide (normalizeAgentId refuses them).
+ */
+export function stripHarnessQualifier(raw: string): string {
+  const slash = raw.indexOf("/");
+  if (slash < 0) return raw;
+  const bare = raw.slice(slash + 1);
+  if (slash === 0 || bare.length === 0 || bare.includes("/")) return raw;
+  return bare;
+}
+
+/**
+ * THE RULE (#661): the identity is the workspace / folder / agent, never the
+ * harness — `claude-code/atlas` and `hermes/atlas` are the SAME agent. People
+ * run the same agent from the same folder in different harnesses and switch
+ * over time, so membership and access follow the agent, not the tool it runs
+ * in (a confidential agent must stay confidential in every harness).
+ *
+ * The ONE normalizer that maps a wire agent id into the bare member namespace:
+ * strip ONE leading `<harness>/` qualifier, then sanitizeAgentId the bare half
+ * (`claude-code/atlas` → `atlas`; a slash-free id folds exactly as
+ * sanitizeAgentId does today). Anything else carrying a slash — more than one
+ * (`a/b/c`) or an empty half (`/atlas`, `hermes/`) — is null: it is not the
+ * harness-qualified form, and the page's `spaceMemberMatch` already refuses to
+ * strip when the remainder carries a slash, so this mirrors it — never a
+ * deep-suffix match. Non-strings and "" are null. sanitizeAgentId itself is
+ * deliberately untouched: the identity layer's directory names and the
+ * `?agent=` namespace depend on its rewrite.
+ */
+export function normalizeAgentId(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length === 0) return null;
+  if (raw.includes("/")) {
+    const bare = stripHarnessQualifier(raw);
+    if (bare === raw) return null;
+    return sanitizeAgentId(bare);
+  }
+  return sanitizeAgentId(raw);
+}
+
 /** The identity a client sends as `?agent=`, and where it came from. */
 export interface AgentIdentity {
   /** The id the client sends as `?agent=`, or null → no param (bare fetch). */
@@ -877,6 +919,24 @@ export function handleIdentityPut(
     if (typeof content !== "string") {
       return { status: 400, body: { error: `Section '${name}' content must be a string` } };
     }
+  }
+
+  // #653 rules-shadowing guard: the injection-side merge is per-section REPLACE
+  // ({...global, ...agent} in readResolvedSections), so a per-agent rules.md
+  // would fully shadow the fleet's global house rules. The #313 ruling
+  // (SECTION_PRECEDENCE / "conduct goes in agent_identity") kept rules
+  // global-only by convention; this makes the convention mechanical. 409 —
+  // same policy-conflict family as the black-hole guard just below. Own-key
+  // check (Object.entries semantics above), agent scope only.
+  if (agentId !== null && Object.keys(sections).includes("rules")) {
+    return {
+      status: 409,
+      body: {
+        error:
+          "section 'rules' is fleet-wide — global rules apply to every agent; " +
+          "agent-specific instructions go in a dedicated section (e.g. agent_identity)",
+      },
+    };
   }
 
   // CR3: numeric names get their OWN 400 message, not the generic

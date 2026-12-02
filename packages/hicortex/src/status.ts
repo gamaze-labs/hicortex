@@ -14,9 +14,9 @@ import { resolveAgentIdentity } from "./identity-store.js";
 import { labelForType } from "./type-labels.js";
 import { readQueueStats } from "./distill-queue.js";
 import { DRAIN_QUEUE_WARN_AGE_HOURS } from "./calibration.js";
+import { readCcMcpRegistration, type CcMcpRegistration } from "./cc-registration.js";
 
 const HICORTEX_HOME = hicortexHome();
-const CC_SETTINGS = join(homedir(), ".claude", "settings.json");
 const OC_CONFIG = join(homedir(), ".openclaw", "openclaw.json");
 
 /**
@@ -73,6 +73,18 @@ export function formatDistillQueueLines(stats: {
     );
   }
   return lines;
+}
+
+/**
+ * The value shown after "CC MCP:" in `hicortex status` (#664/#670). Pure on
+ * the shared reader's shape — BOTH CC files (`claude mcp add` writes
+ * ~/.claude.json, which status used to ignore, so it could say "not
+ * registered" right after init said "Verified: registered") — so the
+ * rendering is unit-testable without the full status printer.
+ */
+export function statusCcMcpLine(reg: CcMcpRegistration): string {
+  if (!reg.registered) return "not registered";
+  return reg.url ? `registered → ${reg.url}` : `registered (in ${reg.file})`;
 }
 
 export async function runStatus(): Promise<void> {
@@ -168,19 +180,8 @@ export async function runStatus(): Promise<void> {
   } catch { /* no OC */ }
   console.log(`  OC plugin:  ${ocInstalled ? "installed" : "not found"}`);
 
-  // CC
-  let ccRegistered = false;
-  let ccUrl = "";
-  try {
-    const raw = readFileSync(CC_SETTINGS, "utf-8");
-    const settings = JSON.parse(raw);
-    const hc = settings?.mcpServers?.hicortex;
-    if (hc) {
-      ccRegistered = true;
-      ccUrl = hc.url ?? "";
-    }
-  } catch { /* no CC settings */ }
-  console.log(`  CC MCP:     ${ccRegistered ? `registered → ${ccUrl}` : "not registered"}`);
+  // CC — through the reader init's detect() uses (both registration files)
+  console.log(`  CC MCP:     ${statusCcMcpLine(readCcMcpRegistration(homedir()))}`);
 
   // Pi (#348): the bundled extension at ~/.pi/agent/extensions/hicortex.ts.
   // "not found" = no Pi on this machine; "not installed" = Pi present, run

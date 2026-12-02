@@ -36,6 +36,7 @@ import { acquireCaptureLock } from "./capture.js";
 import { readNonNegativeConfig } from "./config-read.js";
 import { VOLATILE_STATUS_FILTER } from "./calibration.js";
 import { DEFAULT_BACKUP_RETENTION, pruneBackupArtifacts } from "./backup.js";
+import { resolveSpaces, archivedSpaceIds } from "./spaces.js";
 
 const HICORTEX_HOME = hicortexHome();
 
@@ -126,9 +127,17 @@ export async function runSweepVolatile(
       `[hicortex] sweep-volatile starting (${apply ? "APPLY" : "dry-run"}): db ${dbPath}`,
     );
 
+    // #668: rows of ARCHIVED spaces are not candidates — a frozen row is never
+    // swept (absorbed). The set comes from the SAME config the command already
+    // read; NULL-safe as spaceOf. Empty = every pre-#668 run.
+    const archivedIds = [...archivedSpaceIds(resolveSpaces(config ?? null).spaces)];
+    const archivedSql =
+      archivedIds.length > 0
+        ? ` AND COALESCE(NULLIF(privacy, ''), 'standard') NOT IN (${archivedIds.map(() => "?").join(", ")})`
+        : "";
     const rows = db
-      .prepare(`SELECT id, content FROM memories WHERE ${LIVE_ROW_WHERE}`)
-      .all() as Array<{ id: string; content: string }>;
+      .prepare(`SELECT id, content FROM memories WHERE ${LIVE_ROW_WHERE}${archivedSql}`)
+      .all(...archivedIds) as Array<{ id: string; content: string }>;
     const candidates = VOLATILE_STATUS_FILTER
       ? rows
           .filter((r) => isVolatileStatusEntry(r.content))

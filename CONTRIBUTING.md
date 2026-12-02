@@ -1,7 +1,10 @@
 # Contributing to Hicortex
 
-Thanks for your interest in contributing! Hicortex is open source under MIT,
-maintained by [Gamaze](https://hicortex.gamaze.com).
+Thanks for your interest in contributing! Hicortex is source-available under
+the [PolyForm Noncommercial License 1.0.0](LICENSE) — it is not open source in
+the OSI sense. Noncommercial use is free; commercial use requires a license
+(see [COMMERCIAL.md](COMMERCIAL.md)). Maintained by
+[Gamaze](https://hicortex.gamaze.com).
 
 ## How to contribute
 
@@ -27,7 +30,14 @@ Requirements:
 
 ## Verification
 
-[AGENTS.md](AGENTS.md) at the repository root defines the machine-checkable verification contract. Work is done when the command chain exits with code 0. The contract mirrors what CI runs. Run it before claiming work complete — human and agent contributors alike.
+Build the package before opening a PR:
+
+```bash
+cd packages/hicortex && npm install && npm run build
+```
+
+The project's test suite runs in the maintainers' CI; it is not part of this
+repository.
 
 ## What we accept
 
@@ -41,24 +51,7 @@ Requirements:
 ## What we don't accept (without prior discussion)
 
 - **Architectural rewrites** — open an issue first
-- **New top-level features** that compete with the commercial Pro tier (lesson
-  selection, validation, cross-agent learning, prescriptive distillation,
-  smart context assembly). The OSS scope is the memory client; intelligence
-  features are commercial. We're happy to discuss where the line is in any
-  specific case.
 - **Dependencies on services that aren't free for end users**
-
-## Pro features
-
-Hicortex is open core: the client is MIT-licensed and free forever. Commercial
-"Pro" intelligence features are sold separately by Gamaze and live in a
-private repository. If you're interested in Pro features, see
-[hicortex.gamaze.com](https://hicortex.gamaze.com).
-
-PRs that effectively reimplement Pro features in OSS are not accepted —
-they undermine the economic model that funds OSS development. If you think
-something we're treating as Pro should actually be OSS, open an issue and
-make the case.
 
 ## Reporting security issues
 
@@ -67,5 +60,6 @@ security problems.
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under
-the MIT license (see [LICENSE](LICENSE)).
+By contributing, you agree that your contributions are accepted under the
+project's license, the [PolyForm Noncommercial License 1.0.0](LICENSE). For
+commercial licensing terms, see [COMMERCIAL.md](COMMERCIAL.md).

@@ -77,6 +77,7 @@ import {
   clusterMetadataMismatch,
   type ClusterMetadataMismatch,
 } from "./cluster.js";
+import { spaceOf, resolveSpaces, archivedSpaceIds } from "./spaces.js";
 import { acquireCaptureLock } from "./capture.js";
 import { updateState } from "./state.js";
 import { readNonNegativeConfig } from "./config-read.js";
@@ -191,6 +192,12 @@ export interface DedupReport {
   mismatchSkipped: DedupMismatchCluster[];
   /** #393 guard-C: clusters skipped because a member pair is conflicts-linked. */
   conflictSkipped: DedupConflictCluster[];
+  /**
+   * #668: clusters skipped because ANY member sits in an ARCHIVED space —
+   * refused whole, nothing merged. Optional: present only when the command ran
+   * with an archived set and refused something (the pre-#668 shape otherwise).
+   */
+  archivedSkipped?: DedupConflictCluster[];
   /** Rows that would disappear if every mergeable cluster merged (loser count). */
   plannedMerges: number;
   /**
@@ -270,6 +277,44 @@ export interface LinkRepointPlan {
   toAdd: PlannedLink[];
   skippedSelfLink: number;
   skippedExisting: number;
+  /**
+   * #668: edges left EXACTLY as they are because their other endpoint sits in
+   * an ARCHIVED space — neither re-pointed nor deleted (a frozen row's
+   * memory_links rows must stay byte-identical). They are skipped by BOTH the
+   * plan and the loser-link delete below, so the edge survives verbatim.
+   */
+  keptArchived: number;
+}
+
+/**
+ * #668 — does this edge touch a FROZEN (archived-space) row on its NON-loser
+ * side? The archived row is never a cluster member (planDedup / mergeMemoryIds
+ * refuse such clusters), so the ONLY way a live cluster's merge can reach one
+ * is through an external edge — and it must not: those edges are neither
+ * re-pointed nor deleted (the frozen row's memory_links rows stay
+ * byte-identical). ONE implementation shared by planLinkRepoints (the plan)
+ * and mergeCluster (the delete) so the two can never disagree. The other
+ * endpoints' stamps are resolved once per call through the same spaceOf
+ * vocabulary every other gate uses. An edge between two losers has no
+ * non-loser side and never touches. Absent/empty set → always false.
+ */
+function edgeTouchesArchived(
+  db: Database.Database,
+  edge: { source_id: string; target_id: string },
+  loserIdSet: ReadonlySet<string>,
+  archived: ReadonlySet<string> | undefined,
+  cache: Map<string, string | null>,
+): boolean {
+  if (!archived || archived.size === 0) return false;
+  for (const end of [edge.source_id, edge.target_id]) {
+    if (loserIdSet.has(end)) continue;
+    if (!cache.has(end)) {
+      const row = db.prepare("SELECT privacy FROM memories WHERE id = ?").get(end) as { privacy: string | null } | undefined;
+      cache.set(end, row?.privacy ?? null);
+    }
+    if (archived.has(spaceOf(cache.get(end)))) return true;
+  }
+  return false;
 }
 
 /**
@@ -305,6 +350,7 @@ function planLinkRepoints(
   db: Database.Database,
   canonical: DedupMemberRow,
   losers: DedupMemberRow[],
+  archived?: ReadonlySet<string>,
 ): LinkRepointPlan {
   const loserIdSet = new Set(losers.map((l) => l.id));
   const remap = (id: string): string => (loserIdSet.has(id) ? canonical.id : id);
@@ -323,6 +369,12 @@ function planLinkRepoints(
     strength: number;
   }>;
 
+  // #668: an edge whose OTHER endpoint sits in an ARCHIVED space is left
+  // exactly as it is — not re-pointed, not deleted (edgeTouchesArchived, the
+  // ONE rule shared with mergeCluster's delete).
+  let keptArchived = 0;
+  const otherPrivacy = new Map<string, string | null>();
+
   const existsStmt = db.prepare("SELECT 1 FROM memory_links WHERE source_id = ? AND target_id = ?");
   const plannedPairs = new Set<string>();
   const toAdd: PlannedLink[] = [];
@@ -330,6 +382,10 @@ function planLinkRepoints(
   let skippedExisting = 0;
 
   for (const link of affectedLinks) {
+    if (edgeTouchesArchived(db, link, loserIdSet, archived, otherPrivacy)) {
+      keptArchived++;
+      continue;
+    }
     const newSource = remap(link.source_id);
     const newTarget = remap(link.target_id);
     // Would-be self-link — e.g. a link between two losers in this same
@@ -350,7 +406,7 @@ function planLinkRepoints(
     toAdd.push({ source: newSource, target: newTarget, relationship: link.relationship, strength: link.strength });
   }
 
-  return { toAdd, skippedSelfLink, skippedExisting };
+  return { toAdd, skippedSelfLink, skippedExisting, keptArchived };
 }
 
 /** One cluster's execution plan from `planDedup` — canonical, losers, members. */
@@ -369,6 +425,24 @@ export interface PlanDedupResult {
   mismatchSkipped: DedupMismatchCluster[];
   /** #393 guard-C: clusters set aside on a conflicts-linked member pair. */
   conflictSkipped: DedupConflictCluster[];
+  /**
+   * #668: clusters set aside because ANY member sits in an ARCHIVED space —
+   * present only when `excludeSpaces` was given and refused something, so
+   * every pre-#668 report shape is unchanged.
+   */
+  archivedSkipped?: DedupConflictCluster[];
+}
+
+/** #668 options for planDedup — the archived-space seam. */
+export interface PlanDedupOptions {
+  /**
+   * Archived space ids (archivedSpaceIds over the resolved list). A cluster
+   * with ANY member in one of these spaces is REFUSED whole — never merged,
+   * never re-pointed, never absorbed: an archived row is frozen, and a live
+   * cluster must not be able to reach into it (nor an archived cluster blend
+   * into a live one). Absent/empty = every pre-#668 caller.
+   */
+  excludeSpaces?: ReadonlySet<string>;
 }
 
 /**
@@ -396,18 +470,36 @@ function clusterHasConflictLink(db: Database.Database, memberIds: string[]): boo
  * nightly deterministic merge zone (`runDeterministicMergeZone`): KNN edges
  * (k=10) → union-find clusters → member load → conflicts/metadata-rail
  * classification → canonical pick. Never forked.
+ *
+ * #668: with `excludeSpaces`, a cluster holding ANY archived-space member is
+ * set aside FIRST (archivedSkipped) — before guard-C and the metadata rails,
+ * because a frozen row is not the merge zone's business at all: not merged,
+ * not re-pointed, not absorbed, and its live cluster-mates stay as they are
+ * (the pair re-detects structurally after unarchive).
  */
-export function planDedup(db: Database.Database, threshold: number): PlanDedupResult {
+export function planDedup(
+  db: Database.Database,
+  threshold: number,
+  opts: PlanDedupOptions = {},
+): PlanDedupResult {
   const edges = buildKnnEdges(db, { k: DEDUP_KNN_K, minCosine: threshold });
   const clusters = clusterEdges(edges, threshold);
 
   const mergePlans: DedupMergePlan[] = [];
   const mismatchSkipped: DedupMismatchCluster[] = [];
   const conflictSkipped: DedupConflictCluster[] = [];
+  const archivedSkipped: DedupConflictCluster[] = [];
+  const exclude = opts.excludeSpaces;
 
   for (const memberIds of clusters) {
     const members = loadMembers(db, memberIds);
     if (members.length < 2) continue; // defensive — a member vanished between KNN and load
+
+    // #668: any archived member refuses the WHOLE cluster.
+    if (exclude && exclude.size > 0 && members.some((m) => exclude.has(spaceOf(m.privacy)))) {
+      archivedSkipped.push({ size: members.length, memberIds: members.map((m) => m.id) });
+      continue;
+    }
 
     // #393 guard-C: the conflicts check runs BEFORE the metadata rails — a
     // conflicts link is the judge's semantic verdict ("never blend"), which
@@ -438,7 +530,13 @@ export function planDedup(db: Database.Database, threshold: number): PlanDedupRe
     });
   }
 
-  return { clusterCount: clusters.length, mergePlans, mismatchSkipped, conflictSkipped };
+  return {
+    clusterCount: clusters.length,
+    mergePlans,
+    mismatchSkipped,
+    conflictSkipped,
+    ...(archivedSkipped.length > 0 ? { archivedSkipped } : {}),
+  };
 }
 
 /**
@@ -465,9 +563,12 @@ function mergeCluster(
   canonical: DedupMemberRow,
   losers: DedupMemberRow[],
   injectFailure?: (canonicalId: string) => void,
+  /** #668: archived space ids — edges whose other endpoint is frozen are left
+   *  exactly as they are (not re-pointed, not deleted). */
+  archived?: ReadonlySet<string>,
 ): LinkRepointPlan {
   // 1. Re-point losers' links onto the canonical.
-  const plan = planLinkRepoints(db, canonical, losers);
+  const plan = planLinkRepoints(db, canonical, losers, archived);
   for (const link of plan.toAdd) {
     storage.addLink(db, link.source, link.target, link.relationship, link.strength);
   }
@@ -475,10 +576,21 @@ function mergeCluster(
   // 2. Delete the losers' own link rows — the pre-#392 delete cascaded them
   // with the row; with the row retained, the stale edges must go explicitly
   // (they were either re-pointed in step 1 or deliberately skipped).
-  const deleteLoserLinks = db.prepare(
-    "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
+  // #668: NOT the frozen-touching edges — those survive verbatim (the
+  // archived row's memory_links rows stay byte-identical). Deleted by their
+  // exact ordered pair so nothing else can be caught in the sweep.
+  const deleteByPair = db.prepare(
+    "DELETE FROM memory_links WHERE source_id = ? AND target_id = ?",
   );
-  for (const loser of losers) deleteLoserLinks.run(loser.id, loser.id);
+  const loserIdSet = new Set(losers.map((l) => l.id));
+  const otherPrivacy = new Map<string, string | null>();
+  const loserEdges = db.prepare(
+    `SELECT source_id, target_id FROM memory_links WHERE source_id IN (${losers.map(() => "?").join(", ")}) OR target_id IN (${losers.map(() => "?").join(", ")})`,
+  ).all(...losers.map((l) => l.id), ...losers.map((l) => l.id)) as Array<{ source_id: string; target_id: string }>;
+  for (const edge of loserEdges) {
+    if (edgeTouchesArchived(db, edge, loserIdSet, archived, otherPrivacy)) continue;
+    deleteByPair.run(edge.source_id, edge.target_id);
+  }
 
   // 3. Union tags onto the canonical (reads the losers' tags BEFORE they are
   // cleared below). Weights NULL — the next nightly's reconsolidation pass
@@ -542,7 +654,7 @@ function mergeCluster(
 
 export type MergeMemoryIdsResult =
   | { ok: true; canonicalId: string; loserIds: string[]; linksRepointed: number }
-  | { ok: false; reason: "project_mismatch" | "classification_mismatch" | "conflict_linked" | "no_members" };
+  | { ok: false; reason: "project_mismatch" | "classification_mismatch" | "conflict_linked" | "no_members" | "archived_space" };
 
 /**
  * Merge an explicit set of memories (the judged-pair phase of #392: the
@@ -556,10 +668,21 @@ export type MergeMemoryIdsResult =
  * versa); a conflicts-linked pair refuses it exactly the same way
  * (#393 guard-C). One transaction for the whole set.
  */
-export function mergeMemoryIds(db: Database.Database, ids: string[]): MergeMemoryIdsResult {
+export function mergeMemoryIds(
+  db: Database.Database,
+  ids: string[],
+  /** #668: archived space ids — a cluster with an archived member is refused
+   *  (frozen), and a live cluster's merge leaves frozen-touching edges alone. */
+  archivedSpaces?: ReadonlySet<string>,
+): MergeMemoryIdsResult {
   const unique = [...new Set(ids)];
   const members = loadMembers(db, unique).filter((m) => m.status !== "absorbed");
   if (members.length < 2) return { ok: false, reason: "no_members" };
+
+  // #668: any archived member refuses the whole set (the planDedup rule).
+  if (archivedSpaces && archivedSpaces.size > 0 && members.some((m) => archivedSpaces.has(spaceOf(m.privacy)))) {
+    return { ok: false, reason: "archived_space" };
+  }
 
   // #393 guard-C: a conflicts-linked pair is never blended — the mirror of the
   // project rail (both memories stay live; the caller's verdict was still
@@ -577,7 +700,7 @@ export function mergeMemoryIds(db: Database.Database, ids: string[]): MergeMemor
   }
 
   const { canonical, losers } = pickCanonical(members);
-  const tx = db.transaction(() => mergeCluster(db, canonical, losers));
+  const tx = db.transaction(() => mergeCluster(db, canonical, losers, undefined, archivedSpaces));
   const plan = tx();
   return {
     ok: true,
@@ -634,6 +757,13 @@ export interface DeterministicMergeZoneOptions {
    * (re-discovery is structural: the pairs stay above the threshold).
    */
   deadline?: RunDeadline;
+  /**
+   * #668: archived space ids — threaded to planDedup's excludeSpaces seam.
+   * A cluster with any archived member is refused whole (archived_skipped),
+   * never merged into or out of a frozen space. The nightly derives it once
+   * from its resolved spaces; absent = every pre-#668 caller (the manual CLI).
+   */
+  excludeSpaces?: ReadonlySet<string>;
 }
 
 /**
@@ -663,7 +793,7 @@ export async function runDeterministicMergeZone(
   const dryRun = opts.dryRun ?? false;
 
   try {
-    const plan = planDedup(db, threshold);
+    const plan = planDedup(db, threshold, { excludeSpaces: opts.excludeSpaces });
     const report: DeterministicMergeZoneReport = {
       threshold,
       clusters_found: plan.clusterCount,
@@ -678,6 +808,10 @@ export async function runDeterministicMergeZone(
       skipped_conflict: plan.conflictSkipped.length,
       capped: 0,
       failed: 0,
+      // #668: present only when something was refused (the pre-#668 shape otherwise).
+      ...(plan.archivedSkipped && plan.archivedSkipped.length > 0
+        ? { archived_skipped: plan.archivedSkipped.length }
+        : {}),
     };
 
     // Dry-run: discovery counts + a bounded preview (first 10 clusters) only —
@@ -774,7 +908,7 @@ export async function runDeterministicMergeZone(
           break;
         }
         try {
-          const tx = db.transaction(() => mergeCluster(db, p.canonical, p.losers));
+          const tx = db.transaction(() => mergeCluster(db, p.canonical, p.losers, undefined, opts.excludeSpaces));
           const appliedPlan = tx();
           report.merged_clusters++;
           report.losers_merged += p.losers.length;
@@ -795,6 +929,7 @@ export async function runDeterministicMergeZone(
           `${report.skipped_project_mismatch} skipped (project mismatch), ` +
           `${report.skipped_classification_mismatch ?? 0} skipped (classification mismatch, #332), ` +
           `${report.skipped_conflict} skipped (conflict-flagged)` +
+          (report.archived_skipped ? `, ${report.archived_skipped} skipped (archived space, #668)` : "") +
           (report.capped > 0 ? `, ${report.capped} deferred (run deadline)` : "") +
           (report.failed > 0 ? `, ${report.failed} FAILED` : ""),
       );
@@ -835,6 +970,13 @@ export async function runDedup(options: DedupOptions = {}): Promise<DedupReport>
   const stateDir = options.stateDir ?? HICORTEX_HOME;
   const config = options.config !== undefined ? options.config : readConfig(stateDir);
 
+  // #668: the ARCHIVED set from the config at the hicortex home — the SAME
+  // config the mode check below reads, regardless of --db. A missing or
+  // unreadable config resolves to NO spaces → an empty set → today's
+  // behavior exactly. Threaded through planDedup's excludeSpaces seam and
+  // into the merge (a live cluster leaves frozen-touching edges alone).
+  const archived = archivedSpaceIds(resolveSpaces(config ?? null).spaces);
+
   // Server-mode only — client installs have no local DB.
   if (config?.mode === "client") {
     throw new Error(
@@ -854,14 +996,15 @@ export async function runDedup(options: DedupOptions = {}): Promise<DedupReport>
     );
 
     // Shared discovery core (planDedup) — the manual CLI and the nightly
-    // zone must never disagree on what a cluster is.
-    const plan = planDedup(db, threshold);
+    // zone must never disagree on what a cluster is. #668: a cluster with an
+    // archived member is refused whole (archivedSkipped), like the nightly.
+    const plan = planDedup(db, threshold, { excludeSpaces: archived });
 
     const mergeable: DedupClusterPlan[] = [];
     for (const p of plan.mergePlans) {
       // Read-only preview against the CURRENT DB state — see planLinkRepoints
       // for why apply recomputes this live rather than reusing this snapshot.
-      const linkPlan = planLinkRepoints(db, p.canonical, p.losers);
+      const linkPlan = planLinkRepoints(db, p.canonical, p.losers, archived);
       mergeable.push({
         size: p.membersOldestFirst.length,
         canonicalId: p.canonical.id,
@@ -888,6 +1031,8 @@ export async function runDedup(options: DedupOptions = {}): Promise<DedupReport>
       mergeable,
       mismatchSkipped: plan.mismatchSkipped,
       conflictSkipped: plan.conflictSkipped,
+      // #668: present only when something was refused (the pre-#668 shape otherwise).
+      ...(plan.archivedSkipped && plan.archivedSkipped.length > 0 ? { archivedSkipped: plan.archivedSkipped } : {}),
       plannedMerges,
       linksSkippedExisting: linksSkippedExistingPreview,
     };
@@ -895,8 +1040,9 @@ export async function runDedup(options: DedupOptions = {}): Promise<DedupReport>
     console.log(
       `[hicortex] dedup: ${plan.clusterCount} cluster(s) found, ${mergeable.length} mergeable ` +
         `(${plannedMerges} row(s) would be absorbed), ${plan.mismatchSkipped.length} skipped (project/classification mismatch), ` +
-        `${plan.conflictSkipped.length} skipped (conflict-flagged), ` +
-        `${linksSkippedExistingPreview} link(s) would be skipped (existing edge on the canonical)`,
+        `${plan.conflictSkipped.length} skipped (conflict-flagged)` +
+        (plan.archivedSkipped && plan.archivedSkipped.length > 0 ? `, ${plan.archivedSkipped.length} skipped (archived space, #668)` : "") +
+        `, ${linksSkippedExistingPreview} link(s) would be skipped (existing edge on the canonical)`,
     );
 
     if (!apply) {
@@ -922,6 +1068,13 @@ export async function runDedup(options: DedupOptions = {}): Promise<DedupReport>
       for (const c of plan.conflictSkipped) {
         console.log(
           `[hicortex]   SKIPPED (conflict-flagged): ${c.memberIds.map((id) => id.slice(0, 8)).join(", ")}`,
+        );
+      }
+      // #668: a frozen cluster is not this command's business — listed so the
+      // operator sees why a visible duplicate pair was left alone.
+      for (const c of plan.archivedSkipped ?? []) {
+        console.log(
+          `[hicortex]   SKIPPED (archived space — unarchive it first): ${c.memberIds.map((id) => id.slice(0, 8)).join(", ")}`,
         );
       }
       return report;
@@ -963,7 +1116,7 @@ export async function runDedup(options: DedupOptions = {}): Promise<DedupReport>
       for (const p of plan.mergePlans) {
         try {
           const tx = db.transaction(() =>
-            mergeCluster(db, p.canonical, p.losers, options._injectFailureAfterWrites),
+            mergeCluster(db, p.canonical, p.losers, options._injectFailureAfterWrites, archived),
           );
           const appliedPlan = tx();
           merged++;

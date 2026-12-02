@@ -51,36 +51,51 @@
   body.mode-2d #graph-3d { display: none; }
   body.mode-2d #graph-2d { display: block; }
 
-  /* ---- top bar ---- */
+  /* ---- top bar (#659 round 3: console chrome on a dark field) ----
+     The header/nav carries the console design language (dashboard.html's
+     tokens) scoped to #topbar as --c-* custom properties — they inherit into
+     the account dropdown but never leak into the field chrome below (the
+     graph canvas, #panel filters, #legend, #zoomctl, #detail keep this
+     page's dark :root tokens). Layout stays 48px tall: #panel positions
+     against that edge. */
   #topbar {
+    --c-bg:#f1f5f6; --c-surface:#ffffff; --c-ink:#1e292e; --c-muted:#61717a;
+    --c-hairline:#dfe7ea; --c-teal:#1d7a8c; --c-teal-deep:#14586a;
+    --c-teal-wash:#e4eff2; --c-radius:10px;
+    --c-shadow:0 1px 2px rgba(24,44,48,.04), 0 3px 12px rgba(24,44,48,.06);
     position: fixed; top: 0; left: 0; right: 0;
     display: flex; align-items: center; gap: 10px;
     height: 48px;
-    padding: 0 12px;
-    background: rgba(22, 26, 35, 0.94);
-    border-bottom: 1px solid var(--panel-border);
+    padding: 0 20px;
+    background: var(--c-surface);
+    border-bottom: 1px solid var(--c-hairline);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     z-index: 10;
   }
-  #topbar h1 { font-size: 14px; font-weight: 600; white-space: nowrap; }
-  #meta { color: var(--text-dim); white-space: nowrap; margin-left: auto; }
+  #topbar h1 {
+    font-size: 13px; font-weight: 750; letter-spacing: 0.13em; text-transform: uppercase;
+    white-space: nowrap;
+  }
+  #meta { color: var(--c-muted); white-space: nowrap; margin-left: auto; }
 
-  /* ---- shared console nav links (#249), integrated into the viz topbar ---- */
-  .hc-nav-logo { color: var(--text); text-decoration: none; letter-spacing: 0.02em; }
-  .hc-nav-links { margin-left: 16px; display: flex; align-items: center; gap: 16px; font-size: 14px; }
-  .hc-nav-links a { color: var(--text-dim); text-decoration: none; transition: color 0.12s; }
-  .hc-nav-links a:hover { color: var(--accent); }
-  .hc-nav-links a[data-nav-active] { color: var(--text); }
-  .hc-nav-disabled { color: var(--text-dim); opacity: 0.4; cursor: not-allowed; user-select: none; }
+  /* ---- shared console nav links (#249), integrated into the viz topbar;
+     #659 round 3 restyles them onto the scoped console tokens ---- */
+  .hc-nav-logo { color: var(--c-ink); text-decoration: none; letter-spacing: 0.13em; }
+  .hc-nav-links { margin-left: 16px; display: flex; align-items: center; gap: 16px; font-size: 13px; }
+  .hc-nav-links a { color: var(--c-muted); text-decoration: none; transition: color 0.12s; }
+  .hc-nav-links a:hover { color: var(--c-teal); }
+  .hc-nav-links a[data-nav-active] { color: var(--c-ink); }
+  .hc-nav-disabled { color: var(--c-muted); opacity: 0.4; cursor: not-allowed; user-select: none; }
   /* Account identity (hosted): name + plan pill at the far right. Here the
      topbar's #meta keeps margin-left:auto (it pushes the whole right group —
      meta + account); the account span is simply the last item. */
-  .hc-nav-account { display: inline-flex; align-items: center; gap: 8px; color: var(--text); }
+  .hc-nav-account { display: inline-flex; align-items: center; gap: 8px; color: var(--c-ink); }
   .hc-nav-account .plan {
     display: inline-block; padding: 1px 8px; border-radius: 10px;
-    background: rgba(128,128,128,0.18); font-size: 11px; color: var(--text-dim);
+    background: var(--c-teal-wash); font-size: 11px; color: var(--c-teal-deep);
   }
 
-  /* ---- account menu (#365) ---- */
+  /* ---- account menu (#365) — same structure, console palette ---- */
   /* Dropdown under the nav account element: token reveal/copy, connect
      snippets, plan & billing, sign-out. The wrapper (#nav-account) becomes
      the positioning context; the panel is absolute + right-aligned under it,
@@ -88,46 +103,46 @@
   .hc-nav-account { position: relative; }
   .acct-trigger {
     display: inline-flex; align-items: center; gap: 6px;
-    background: transparent; color: var(--text); border: none; border-radius: 6px;
+    background: transparent; color: var(--c-ink); border: none; border-radius: 6px;
     padding: 4px 8px; font: inherit; cursor: pointer;
   }
-  .acct-trigger:hover { background: rgba(128,128,128,0.15); }
-  .acct-caret { color: var(--text-dim); font-size: 10px; }
+  .acct-trigger:hover { background: var(--c-teal-wash); }
+  .acct-caret { color: var(--c-muted); font-size: 10px; }
   .acct-menu {
     display: none; position: absolute; top: calc(100% + 8px); right: 0;
     min-width: 320px; max-width: min(420px, calc(100vw - 40px));
-    background: var(--panel); border: 1px solid var(--panel-border); border-radius: 8px;
+    background: var(--c-surface); border: 1px solid var(--c-hairline); border-radius: var(--c-radius);
     padding: 12px; z-index: 60;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.35);
-    color: var(--text); font-size: 13px; text-align: left;
+    box-shadow: var(--c-shadow);
+    color: var(--c-ink); font-size: 13px; text-align: left;
   }
   .acct-menu.open { display: block; }
   .acct-label {
     font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em;
-    color: var(--text-dim); margin: 8px 0 4px;
+    color: var(--c-muted); margin: 8px 0 4px;
   }
   .acct-menu .acct-label:first-child { margin-top: 0; }
   .acct-token-row { display: flex; align-items: center; gap: 6px; }
   .acct-token {
     flex: 1; min-width: 0;
     font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    background: var(--bg); border: 1px solid var(--panel-border); border-radius: 4px;
-    padding: 4px 8px; color: var(--text);
+    background: var(--c-bg); border: 1px solid var(--c-hairline); border-radius: 4px;
+    padding: 4px 8px; color: var(--c-ink);
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .acct-btn {
-    background: var(--panel); color: var(--text);
-    border: 1px solid var(--panel-border); border-radius: 4px;
+    background: var(--c-surface); color: var(--c-ink);
+    border: 1px solid var(--c-hairline); border-radius: 4px;
     padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer;
   }
-  .acct-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .acct-btn:hover { border-color: var(--c-teal); color: var(--c-teal); }
   .acct-btn:disabled { opacity: 0.5; cursor: default; }
-  .acct-menu details { border-top: 1px solid var(--panel-border); margin-top: 10px; padding-top: 8px; }
-  .acct-menu summary { cursor: pointer; color: var(--text-dim); font-size: 13px; }
-  .acct-menu summary:hover { color: var(--accent); }
+  .acct-menu details { border-top: 1px solid var(--c-hairline); margin-top: 10px; padding-top: 8px; }
+  .acct-menu summary { cursor: pointer; color: var(--c-muted); font-size: 13px; }
+  .acct-menu summary:hover { color: var(--c-teal); }
   .acct-snippet { margin-bottom: 8px; }
   .acct-snippet pre {
-    background: var(--bg); border: 1px solid var(--panel-border); border-radius: 4px;
+    background: var(--c-bg); border: 1px solid var(--c-hairline); border-radius: 4px;
     padding: 8px; margin: 4px 0;
     font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     white-space: pre-wrap; word-break: break-all;
@@ -136,11 +151,11 @@
   .acct-link {
     display: block; width: 100%; text-align: left;
     background: transparent; border: none; border-radius: 4px;
-    color: var(--text); font: inherit; font-size: 13px;
+    color: var(--c-ink); font: inherit; font-size: 13px;
     padding: 6px 8px; cursor: pointer;
   }
-  .acct-link:hover { background: rgba(128,128,128,0.15); }
-  .acct-link.acct-danger:hover { color: var(--danger); }
+  .acct-link:hover { background: var(--c-teal-wash); color: var(--c-teal-deep); }
+  .acct-link.acct-danger:hover { background: #f6e8e4; color: #a0402c; }
 
   /* ---- left control panel ---- */
   #panel {
@@ -164,6 +179,44 @@
     padding: 3px 6px; font: inherit;
   }
   #panel input[type="range"] { flex: 1; min-width: 0; accent-color: var(--accent); }
+  /* ---- ranked search browser (#644 round 3) — one results list under the
+     existing highlight filter; native dark-blue tokens, the calm accent
+     family only (zero neon) ---- */
+  #search-results { margin-top: 6px; }
+  #search-results:empty { display: none; }
+  #search-results .s-state {
+    color: var(--text-dim); font-size: 12px; padding: 6px 2px; line-height: 1.5;
+    overflow-wrap: break-word;
+  }
+  #search-results .s-note {
+    color: var(--text-dim); font-size: 11px; padding: 6px 2px; line-height: 1.45;
+  }
+  #search-results .s-row {
+    display: block; width: 100%; text-align: left;
+    background: transparent; border: none; border-bottom: 1px solid var(--panel-border);
+    border-radius: 0; padding: 7px 2px; cursor: pointer; font: inherit; color: var(--text);
+  }
+  #search-results .s-row:hover { background: rgba(91, 157, 217, 0.10); }
+  #search-results .s-row:last-of-type { border-bottom: none; }
+  #search-results .s-row .tt {
+    font-size: 12.5px; line-height: 1.4; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  #search-results .s-row .sn {
+    font-size: 11px; color: var(--text-dim); margin-top: 1px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  #search-results .s-row .bm {
+    color: var(--accent); border: 1px solid var(--accent); border-radius: 999px;
+    font-size: 10px; padding: 0 6px; margin-left: 4px;
+  }
+  #search-results .s-row.weak { opacity: 0.55; }
+  #search-results .s-more {
+    display: block; width: 100%; text-align: center;
+    background: transparent; border: none; border-bottom: 1px solid var(--panel-border);
+    color: var(--accent); font: inherit; font-size: 12px; padding: 6px 2px; cursor: pointer;
+  }
+  #search-results .s-more:hover { background: rgba(91, 157, 217, 0.10); }
   #panel .val { flex: none; width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
   #panel button {
     background: var(--accent); color: #0b0d12; font: inherit; font-weight: 600;
@@ -318,7 +371,6 @@
   <nav class="hc-nav-links">
     <a href="/dashboard">Dashboard</a>
     <a href="/viz" data-nav-active>Graph</a>
-    <a href="/identity/ui">Identity</a>
     <span class="hc-nav-disabled" title="Coming soon — #250">Self-improvement</span>
   </nav>
   <span id="meta"></span>
@@ -359,9 +411,14 @@
   </div>
 
   <h2>Search</h2>
-  <div class="row tip-up" data-tip="Highlight memories matching this text; everything else dims. Clear to reset.">
-    <input type="text" id="search" placeholder="highlight matching nodes…">
+  <div class="row tip-up" data-tip="Rank memories by relevance (server search) AND highlight matching nodes — everything else dims. Clear to reset.">
+    <input type="text" id="search" placeholder="search memories…">
   </div>
+  <!-- Ranked search browser (#644 round 3) — the successor of the dashboard
+       floor's results list, living under the existing highlight filter.
+       Rendered by renderSearchResults(): ranked server rows (GET /search),
+       honest states, best-match badge, results tail + expander. -->
+  <div id="search-results"></div>
 
   <div class="hint">Click a node to read the memory. White halo = hub.</div>
 </div>
@@ -1469,6 +1526,190 @@
     }
   }
   inpSearch.addEventListener("input", applySearch);
+
+  // =========================================================================
+  // Ranked search browser (#644 round 3) — the successor of the dashboard
+  // floor's results list (moved here by the redesign; built in this PR).
+  // The same mechanics carried from the dashboard floor: a debounced
+  // GET /search (limit 60 — the floor's own convention), ranked server
+  // rows with their MEASURED similarity, the best-match badge (derived
+  // from the max measured similarity, never row position — #425 owns
+  // ranking), the results tail + expander (top 10 full contrast, the rest
+  // dimmed behind the expander), and the honest states (searching… /
+  // failed / no matches; a fabricated zero never stands in for unknown).
+  // AUGMENTS, does not replace, the node-highlight filter above: the
+  // highlight dims the graph for the query; the list surfaces memories
+  // the current graph filters may have hidden. No relevance floor is
+  // sent — viz holds no /dashboard/field echo, and the absent param is
+  // the server's ungated behavior. GET /search only: no new endpoints,
+  // no server changes.
+  // Routing: a row click opens the EXISTING click-to-detail when the
+  // memory is in the current graph; otherwise an honest inline note
+  // (the memory exists but the active filters exclude it — widen and
+  // Apply). There is no browse list here: viz holds no client-side
+  // strength-ranked corpus, so an empty query renders no list (honest
+  // empty state, never dressed as results).
+  // =========================================================================
+  var RESULTS_STRONG_N = 10;   // rows shown before the expander (the floor's convention)
+  /** Pure split plan: head rows at full contrast, tail rows behind the
+   *  expander. ≤STRONG rows → no expander at all (nothing to fold). */
+  function resultsTailPlan(n, expanded) {
+    if (n <= RESULTS_STRONG_N) return { head: n, tail: 0, expander: null };
+    var t = n - RESULTS_STRONG_N;
+    return { head: RESULTS_STRONG_N, tail: t, expander: (expanded ? "hide weaker" : "weaker") + " matches (" + t + ")" };
+  }
+  function firstLine(s) { var i = s.indexOf("\n"); return i < 0 ? s : s.slice(0, i); }
+  /** The /search URL for one query (fetch-inspection pin): the query param
+   *  + the floor's limit-60 convention, nothing else — no floor, no project
+   *  filter (the brief's param list; viz has no project context to send). */
+  function searchUrl(q) {
+    return "/search?query=" + encodeURIComponent(q) + "&limit=60";
+  }
+  /** Best MEASURED similarity among the rows — the badge marks the
+   *  strongest semantic hit without reordering the server's ranking. */
+  function bestMatchId(rows) {
+    var bestId = null, bestSim = -1;
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      if (r && typeof r.similarity === "number" && r.similarity > bestSim) { bestSim = r.similarity; bestId = r.id; }
+    }
+    return bestId;
+  }
+  function nodeById(id) {
+    for (var i = 0; i < raw.nodes.length; i++) if (raw.nodes[i].id === id) return raw.nodes[i];
+    return null;
+  }
+  /** Render the results panel. `results` mirrors the fetch lifecycle:
+   *  null = pending (or failed, per opts.failed), [] = explicit no
+   *  matches, rows = ranked render. opts.inGraph(id) routes clicks (the
+   *  rig injects a stub; the page passes nodeById). EVERY interpolated
+   *  string goes through esc() — the pinned security property. */
+  function renderSearchResults(box, q, results, expanded, opts) {
+    opts = opts || {};
+    var failed = !!opts.failed;
+    var inGraph = opts.inGraph || function () { return false; };
+    box.innerHTML = "";
+    if (!q) return;   // empty query → empty panel (honest empty state)
+    if (!results) {
+      var pend = document.createElement("div");
+      pend.className = "s-state";
+      pend.textContent = failed
+        ? "search failed — check the connection and try again"
+        : "searching…";
+      box.appendChild(pend);
+      return;
+    }
+    var count = document.createElement("div");
+    count.className = "s-state";
+    if (!results.length) {
+      count.textContent = "no matches for “" + q + "” — no memories match this phrase";
+      box.appendChild(count);
+      return;
+    }
+    count.textContent = String(results.length) + (results.length === 1 ? " result" : " results") + " for “" + q + "”";
+    box.appendChild(count);
+    var bestId = bestMatchId(results);
+    var tail = resultsTailPlan(results.length, expanded);
+    var mkRow = function (r, i) {
+      var row = document.createElement("button");
+      row.type = "button";
+      row.className = "s-row" + (tail && i >= RESULTS_STRONG_N ? " weak" : "");
+      row.dataset.id = r.id;
+      var title = document.createElement("div");
+      title.className = "tt";
+      title.textContent = r.content ? firstLine(r.content) : "(untitled)";
+      var sub = document.createElement("div");
+      sub.className = "sn";
+      // Honest nulls: each provenance piece renders only when the payload
+      // carries it; similarity renders only when MEASURED (an FTS-only hit
+      // says so instead of inventing a number).
+      var bits = [];
+      if (r.memory_type) bits.push(String(r.memory_type).toLowerCase());
+      if (r.project) bits.push(String(r.project));
+      if (r.source_agent) bits.push(String(r.source_agent));
+      if (r.created_at) bits.push(String(r.created_at).slice(0, 10));
+      if (typeof r.similarity === "number") bits.push("sim " + r.similarity.toFixed(2));
+      else if (r.source === "fts") bits.push("token match");
+      var subHtml = esc(bits.join(" · "));
+      if (r.id === bestId) subHtml += ' · <span class="bm">best match</span>';
+      sub.innerHTML = subHtml;
+      row.appendChild(title);
+      row.appendChild(sub);
+      box.appendChild(row);
+    };
+    // strong window at full contrast → the expander → the dimmed tail
+    for (var i = 0; i < tail.head; i++) mkRow(results[i], i);
+    if (tail.tail > 0) {
+      var exp = document.createElement("button");
+      exp.type = "button";
+      exp.className = "s-more";
+      exp.setAttribute("aria-expanded", expanded ? "true" : "false");
+      exp.textContent = (expanded ? "▾ " : "▸ ") + tail.expander;
+      exp.addEventListener("click", function () {
+        weakExpanded = !weakExpanded;
+        renderSearchResults(document.getElementById("search-results"), searchText, searchRows, weakExpanded, { inGraph: nodeByIdBool });
+      });
+      box.appendChild(exp);
+      if (expanded) for (var j = tail.head; j < results.length; j++) mkRow(results[j], j);
+    }
+  }
+  function nodeByIdBool(id) { return !!nodeById(id); }
+  var searchText = "";   // the trimmed, lower-cased query that owns the panel
+  var searchRows = null; // last /search results (null = pending/failed)
+  var searchFailed = false;
+  var weakExpanded = false;   // a new query folds the tail away again
+  var sTimer = null;
+  var searchResultsBox = document.getElementById("search-results");
+  searchResultsBox.addEventListener("click", function (e) {
+    var rowEl = e.target && e.target.closest ? e.target.closest(".s-row") : null;
+    if (!rowEl) return;
+    var n = nodeById(rowEl.dataset.id);
+    if (n) { openDetail(n); return; }
+    // Honest no-route state: the memory exists but the active graph
+    // filters exclude it — say so instead of a silent no-op.
+    var note = document.createElement("div");
+    note.className = "s-note";
+    note.textContent = "That memory is not in the current graph view — widen the filters and Apply to open it.";
+    var old = searchResultsBox.querySelector(".s-note");
+    if (old) old.remove();
+    searchResultsBox.appendChild(note);
+  });
+  // The debounced fetch (the floor's pattern, viz's fetch/auth idiom): a
+  // keystroke clears pending state immediately (the previous query's rows
+  // never linger as if current) and folds the tail; the timer refuses a
+  // box emptied since the keystroke and drops stale responses.
+  inpSearch.addEventListener("input", function (e) {
+    clearTimeout(sTimer);
+    searchFailed = false;
+    searchRows = null;
+    weakExpanded = false;
+    searchText = e.target.value.trim().toLowerCase();
+    renderSearchResults(searchResultsBox, searchText, searchRows, false);
+    if (!searchText) return;
+    sTimer = setTimeout(function () {
+      var q = e.target.value.trim();
+      if (!q) return;                          // box emptied since the keystroke
+      if (q.toLowerCase() !== searchText) return;   // a newer keystroke owns the fetch
+      var headers = {};
+      if (token) headers["Authorization"] = "Bearer " + token;
+      fetch(searchUrl(q), { headers: headers })
+        .then(function (resp) {
+          if (resp.status === 401) { showTokenPrompt(); throw new Error("unauthorized"); }
+          if (!resp.ok) throw new Error("Server error " + resp.status);
+          return resp.json();
+        })
+        .then(function (data) {
+          if (q.toLowerCase() !== searchText) return;   // stale response — drop it
+          searchRows = data.results || [];
+          renderSearchResults(searchResultsBox, searchText, searchRows, weakExpanded, { inGraph: nodeByIdBool });
+        })
+        .catch(function (err) {
+          if (err.message === "unauthorized") return;   // prompt already shown
+          searchFailed = true;
+          renderSearchResults(searchResultsBox, searchText, null, false, { failed: true });
+        });
+    }, 90);
+  });
 
   // =========================================================================
   // Detail panel — memory content is ALWAYS set via textContent, never

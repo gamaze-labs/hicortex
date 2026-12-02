@@ -1006,18 +1006,28 @@ export function getLessons(
 
 /**
  * Get memories older than cutoff with zero access (prune candidates).
+ *
+ * #668: `archivedSpaces` (optional) excludes rows of ARCHIVED spaces — a
+ * frozen row is never a prune candidate (the stage would otherwise delete
+ * it). Absent = every pre-#668 caller.
  */
 export function getPruneCandidates(
   db: Database.Database,
-  cutoffIso: string
+  cutoffIso: string,
+  archivedSpaces?: ReadonlySet<string>,
 ): Memory[] {
+  const ids = archivedSpaces && archivedSpaces.size > 0 ? [...archivedSpaces] : [];
+  const excludeSql =
+    ids.length > 0
+      ? ` AND COALESCE(NULLIF(privacy, ''), 'standard') NOT IN (${ids.map(() => "?").join(", ")})`
+      : "";
   const rows = db
     .prepare(
       `SELECT * FROM memories
-       WHERE created_at < ? AND access_count = 0
+       WHERE created_at < ? AND access_count = 0${excludeSql}
        ORDER BY created_at ASC`
     )
-    .all(cutoffIso) as Array<Record<string, unknown>>;
+    .all(cutoffIso, ...ids) as Array<Record<string, unknown>>;
   return rows.map(rowToMemory);
 }
 

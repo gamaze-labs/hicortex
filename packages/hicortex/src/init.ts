@@ -19,17 +19,27 @@
  *   - Offer the Claude Desktop stdio MCP entry (opt-in, #381)
  *   - Strip old static CLAUDE.md learnings block if present
  *   - Remove legacy pre-0.10 CC commands (/learn, /hicortex-activate) if present
+ *
+ * Two flows, ONE set of install steps (#670): the terminal flow (runInit —
+ * detect, report, ask, install) and the interview flow (`init plan` /
+ * `init apply` — an agent relays the questions, the person answers in the
+ * conversation). Both end in executeInstall(); the decisions live as data in
+ * install-questions.ts, so the flows cannot drift.
  */
 
 import { hicortexHome } from "./paths.js";
 import { writeLocalhostBypassMarker } from "./localhost-bypass.js";
+// A separate import line on purpose: tests/localhost-bypass.test.ts pins the
+// line above as the marker-wiring guard.
+import { localhostBypassMarkerPath } from "./localhost-bypass.js";
 import { sendLifecycleEvent } from "./telemetry.js";
 import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, statSync, symlinkSync, rmSync, renameSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { homedir, platform } from "node:os";
+import { homedir, platform, arch } from "node:os";
 import { execSync } from "node:child_process";
-import { createInterface } from "node:readline";
 import { randomBytes, randomUUID } from "node:crypto";
+import { ask, answerText, NO_ANSWER } from "./ask.js";
+import { readCcMcpRegistration } from "./cc-registration.js";
 import { removeLessonsBlock } from "./claude-md.js";
 import {
   desktopConfigDir,
@@ -43,6 +53,36 @@ import { parseHours, readNonNegativeConfig } from "./config-read.js";
 import { DEFAULT_FIRST_RUN_LOOKBACK_DAYS } from "./calibration.js";
 import { resolveNightlyTimeBudgetMinutes } from "./run-deadline.js";
 import { sanitizeAgentId } from "./identity-store.js";
+import { DEFAULT_BIND_HOST, DEFAULT_SERVER_PORT } from "./server-defaults.js";
+import {
+  HARNESS_IDS,
+  OPENCLAW_INSTALL_COMMAND,
+  applyModelDecision,
+  buildModelOptions,
+  defaultModelIndex,
+  describeModel,
+  formatModelMenu,
+  formatProblem,
+  isModelConfigured,
+  mergeFlagsIntoAnswers,
+  modelOutcomeLines,
+  parseHarnessList,
+  planData,
+  renderPlan,
+  renderResult,
+  resultStatus,
+  validateAnswers,
+  type ApplyFlags,
+  type ConfiguredModel,
+  type HarnessConnection,
+  type HarnessId,
+  type InstallFacts,
+  type InstallOutcome,
+  type ModelDecision,
+  type ModelDetection,
+  type Problem,
+  type ResolvedInstall,
+} from "./install-questions.js";
 import type { DomainDef } from "./types.js";
 
 const HICORTEX_HOME = hicortexHome();
@@ -73,7 +113,6 @@ const PI_AGENT_DIR = join(homedir(), ".pi", "agent");
 /** opencode's config/data dirs — either present means opencode is installed. */
 const OPENCODE_CONFIG_DIR = join(homedir(), ".config", "opencode");
 const OPENCODE_DATA_DIR = join(homedir(), ".local", "share", "opencode");
-const DEFAULT_PORT = 8787;
 
 // ---------------------------------------------------------------------------
 // Detection
@@ -86,11 +125,15 @@ interface DetectionResult {
   remoteServerUrl?: string;
   ocPlugin: boolean;
   ccMcpRegistered: boolean;
+  /** Claude Code is installed (~/.claude dir or a `claude` binary). */
+  ccFound: boolean;
   hermesFound: boolean;
   piFound: boolean;
   opencodeFound: boolean;
   desktopFound: boolean;
   desktopDir?: string;
+  /** OpenClaw is installed (~/.openclaw/openclaw.json exists) — a plan fact (#670); init installs no OC plugin itself. */
+  ocFound: boolean;
   existingDb: boolean;
   dbPath?: string;
   memoryCount?: number;
@@ -102,10 +145,12 @@ async function detect(): Promise<DetectionResult> {
     remoteServer: false,
     ocPlugin: false,
     ccMcpRegistered: false,
+    ccFound: false,
     hermesFound: false,
     piFound: false,
     opencodeFound: false,
     desktopFound: false,
+    ocFound: false,
     existingDb: false,
   };
 
@@ -113,12 +158,12 @@ async function detect(): Promise<DetectionResult> {
   // version, llm) — /health itself is the public minimal {status:"ok"} probe
   // (#253). localhost bypasses auth, so co-located detect gets the fields.
   try {
-    const resp = await fetch(`http://127.0.0.1:${DEFAULT_PORT}/health/detail`, {
+    const resp = await fetch(`http://127.0.0.1:${DEFAULT_SERVER_PORT}/health/detail`, {
       signal: AbortSignal.timeout(2000),
     });
     if (resp.ok) {
       result.localServer = true;
-      result.localServerUrl = `http://127.0.0.1:${DEFAULT_PORT}`;
+      result.localServerUrl = `http://127.0.0.1:${DEFAULT_SERVER_PORT}`;
       const data = await resp.json() as { memories?: number };
       result.memoryCount = data.memories;
     }
@@ -172,21 +217,18 @@ async function detect(): Promise<DetectionResult> {
     const installs = config?.plugins?.installs ?? {};
     result.ocPlugin = "hicortex" in entries || "hicortex" in installs || "hicortex-memory" in entries;
   } catch { /* no OC config */ }
+  result.ocFound = existsSync(OC_CONFIG);
 
-  // Check CC MCP registration (claude mcp add writes to .claude.json, not settings.json)
-  for (const configPath of [
-    join(homedir(), ".claude.json"),
-    CC_SETTINGS,
-  ]) {
-    try {
-      const raw = readFileSync(configPath, "utf-8");
-      const settings = JSON.parse(raw);
-      if ("hicortex" in (settings?.mcpServers ?? {})) {
-        result.ccMcpRegistered = true;
-        break;
-      }
-    } catch { /* file doesn't exist */ }
-  }
+  // Check CC MCP registration — both CC files (claude mcp add writes
+  // ~/.claude.json, not settings.json) through the reader `status` shares.
+  result.ccMcpRegistered = readCcMcpRegistration(homedir()).registered;
+
+  // Claude Code installed? The installer writes its config either way (the
+  // MCP entry + hooks) so everything is ready when it arrives — the Actions
+  // summary discloses that when it is not here (#664/#670). Same binary
+  // lookup the model menu uses; imported lazily like persistLlmConfig does.
+  const { findClaudeBinary } = await import("./llm.js");
+  result.ccFound = existsSync(join(homedir(), ".claude")) || findClaudeBinary() !== null;
 
   // Check existing DB
   const canonicalDb = join(HICORTEX_HOME, "hicortex.db");
@@ -206,7 +248,42 @@ async function detect(): Promise<DetectionResult> {
 // Actions
 // ---------------------------------------------------------------------------
 
-function registerCcMcp(serverUrl: string): void {
+/** What `claude mcp list` said about the hicortex entry once init wrote it. "unverifiable" = no claude CLI to ask. */
+export type CcMcpVerification = "connected" | "registered" | "missing" | "unverifiable";
+
+/** What the Claude Code MCP registration did — for the RESULT block (#670); null when nothing was written. */
+export interface CcMcpRegistration {
+  via: "claude-cli" | "direct";
+  /** The file CC reads the entry from (~/.claude.json — written by the claude CLI, or by init's fallback). */
+  file: string;
+  /** The outcome of the post-write verification — what the RESULT block relays, never the intent. */
+  verified: CcMcpVerification;
+}
+
+/**
+ * The RESULT block's Claude Code line for the MCP entry: what was written AND
+ * whether `claude mcp list` confirmed it. The step log says this while the
+ * install runs; the RESULT block is what an agent relays, so it must carry
+ * the same truth — a registration that was written but not confirmed must
+ * not read as "registered". Pure.
+ */
+export function ccMcpResultLine(reg: CcMcpRegistration): string {
+  const how = reg.via === "claude-cli" ? "via claude mcp add" : `directly to ${reg.file}`;
+  switch (reg.verified) {
+    case "connected":
+      return "MCP registered — confirmed by claude mcp list (connected)";
+    case "registered":
+      return "MCP registered — claude mcp list shows it; restart Claude Code to connect";
+    case "missing":
+      return `MCP written ${how} but NOT confirmed by claude mcp list — run it; if hicortex is absent, re-run init apply`;
+    case "unverifiable":
+      return `MCP written ${how}; could not verify (claude CLI not found) — run claude mcp list after installing Claude Code`;
+  }
+}
+
+function registerCcMcp(serverUrl: string): CcMcpRegistration | null {
+  const claudeJsonPath = join(homedir(), ".claude.json");
+  let via: CcMcpRegistration["via"] = "claude-cli";
   try {
     // Remove existing entry first (idempotent — ignore if not found)
     try { execSync("claude mcp remove hicortex 2>/dev/null", { encoding: "utf-8", stdio: "pipe" }); } catch { /* not found */ }
@@ -217,18 +294,18 @@ function registerCcMcp(serverUrl: string): void {
     );
     console.log(`  ✓ Registered MCP server via claude CLI`);
   } catch (err) {
+    via = "direct";
     // Fallback: write directly to ~/.claude.json (where CC reads MCP servers)
     const msg = err instanceof Error ? err.message : String(err);
     console.log(`  ⚠ claude CLI registration failed (${msg}), writing ~/.claude.json directly`);
 
-    const claudeJsonPath = join(homedir(), ".claude.json");
     let config: Record<string, unknown> = {};
     if (existsSync(claudeJsonPath)) {
       try {
         config = JSON.parse(readFileSync(claudeJsonPath, "utf-8"));
       } catch {
         console.log(`  ⚠ ${claudeJsonPath} exists but is not valid JSON — skipping MCP registration. Fix the file, then re-run init or run: claude mcp add hicortex --transport sse ${serverUrl}/sse`);
-        return;
+        return null;
       }
     }
 
@@ -247,8 +324,9 @@ function registerCcMcp(serverUrl: string): void {
 
   // Post-install verification (finding #5): a registration that wrote files
   // but didn't actually take can still look "done". Best-effort confirm and,
-  // either way, tell the user exactly how to check.
-  verifyCcMcp();
+  // either way, tell the user exactly how to check — and hand the outcome to
+  // the RESULT block, which must not claim more than this saw.
+  return { via, file: claudeJsonPath, verified: verifyCcMcp() };
 }
 
 /**
@@ -271,18 +349,20 @@ export function parseMcpListStatus(mcpListOutput: string): "connected" | "regist
  * Best-effort post-install check that the hicortex MCP is actually registered
  * (and, when reachable, connected). NEVER fails init — if the claude CLI is
  * absent (e.g. registration went via the ~/.claude.json fallback), we can't
- * query it, so we just tell the user how to confirm. Closes the "looks
+ * query it, so we just tell the user how to confirm. Returns what it saw so
+ * the RESULT block reports the outcome, not the intent. Closes the "looks
  * configured but isn't, with no verification" gap.
  */
-function verifyCcMcp(): void {
+function verifyCcMcp(): CcMcpVerification {
   let out: string;
   try {
     out = execSync("claude mcp list", { encoding: "utf-8", stdio: "pipe" });
   } catch {
     console.log("  ℹ After restarting Claude Code, confirm with `claude mcp list` (hicortex should show ✓ Connected).");
-    return;
+    return "unverifiable";
   }
-  switch (parseMcpListStatus(out)) {
+  const status = parseMcpListStatus(out);
+  switch (status) {
     case "connected":
       console.log("  ✓ Verified: hicortex MCP registered and connected");
       break;
@@ -293,9 +373,17 @@ function verifyCcMcp(): void {
       console.log("  ⚠ Could NOT confirm the hicortex MCP registration — run `claude mcp list`; if it's absent, re-run init.");
       break;
   }
+  return status;
 }
 
-function allowHicortexTools(): void {
+/** What the CC tool-permission step did: `wrote` is true only when the rule was added (a re-init finds it present). */
+interface CcPermsResult {
+  file: string | null;
+  wrote: boolean;
+  skipped?: string;
+}
+
+function allowHicortexTools(): CcPermsResult {
   // Only EDIT an existing CC settings file — never invent one. On a host with
   // no CC client (a server, or a Hermes-only box) ~/.claude/settings.json is
   // absent; creating a stub there is wrong, and the earlier mkdir+write was the
@@ -306,14 +394,14 @@ function allowHicortexTools(): void {
       `  ℹ ${CC_SETTINGS} not found — skipping CC tool permissions (no CC client here; ` +
       `the MCP works, CC will ask before tool use).`
     );
-    return;
+    return { file: null, wrote: false, skipped: `${CC_SETTINGS} not found (no CC client here)` };
   }
   let settings: Record<string, unknown>;
   try {
     settings = JSON.parse(readFileSync(CC_SETTINGS, "utf-8"));
   } catch {
     console.log(`  ⚠ ${CC_SETTINGS} exists but is not valid JSON — skipping tool permissions. Fix the file, then re-run init or add "mcp__hicortex__*" to permissions.allow manually.`);
-    return;
+    return { file: null, wrote: false, skipped: `${CC_SETTINGS} is not valid JSON` };
   }
 
   if (!settings.permissions) settings.permissions = {};
@@ -326,7 +414,9 @@ function allowHicortexTools(): void {
     allow.push(rule);
     writeFileSync(CC_SETTINGS, JSON.stringify(settings, null, 2));
     console.log(`  ✓ Added Hicortex tool permissions to ${CC_SETTINGS}`);
+    return { file: CC_SETTINGS, wrote: true };
   }
+  return { file: CC_SETTINGS, wrote: false };
 }
 
 function cleanupLegacyCcCommands(): void {
@@ -377,6 +467,17 @@ function cleanupLegacyCcCommands(): void {
 // ---------------------------------------------------------------------------
 
 /**
+ * What one harness setup step did — for the RESULT block (#670): the files
+ * it wrote, and a plain sentence saying how the harness is connected (or why
+ * nothing was written). Every setup* returns one; the terminal flow prints
+ * its own lines and ignores it.
+ */
+interface HarnessStep {
+  written: string[];
+  note: string;
+}
+
+/**
  * Install the bundled Pi extension (#348): one dependency-free .ts file Pi
  * loads from ~/.pi/agent/extensions/. Deliberately NO config write — the
  * extension self-resolves the server from ~/.hicortex/config.json (the file
@@ -385,12 +486,12 @@ function cleanupLegacyCcCommands(): void {
  * land; skips gracefully when the bundled source is absent (e.g. a dev
  * checkout without the packaged copy).
  */
-function setupPi(): void {
+function setupPi(): HarnessStep {
   const extensionSource = join(__dirname, "..", "pi-extension", "hicortex", "index.ts");
 
   if (!existsSync(extensionSource)) {
     console.log("  ⚠ Pi extension not found in package — skipping Pi setup");
-    return;
+    return { written: [], note: "extension NOT written — this package ships no Pi extension (a dev checkout without the bundled copy)" };
   }
 
   const extensionsDir = join(PI_AGENT_DIR, "extensions");
@@ -400,11 +501,41 @@ function setupPi(): void {
   console.log(`  ✓ Copied Pi extension to ${target}`);
 
   console.log("  → Restart Pi sessions to load the extension (recall, identity, lessons, 9 tools)");
+  return { written: [target], note: `extension copied to ${target} — restart Pi sessions to load it` };
 }
 
 // ---------------------------------------------------------------------------
 // opencode setup
 // ---------------------------------------------------------------------------
+
+/**
+ * First dotted integer in a version string ("2.4.1" → 2, "opencode 1.18.20"
+ * → 1); null when nothing parseable is found. Exported for tests.
+ */
+export function parseOpencodeVersion(out: string): number | null {
+  const m = out.match(/(\d+)\.\d+/);
+  if (!m) return null;
+  const n = Number.parseInt(m[1], 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Best-effort `opencode --version`, parsed to a major, or null when the
+ * binary is absent, times out, or prints something unparseable. Exported
+ * for tests (#646 AC9).
+ */
+export function opencodeMajorVersion(): number | null {
+  try {
+    const out = execSync("opencode --version", {
+      encoding: "utf-8",
+      timeout: 5000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return parseOpencodeVersion(String(out).trim());
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Install the bundled opencode plugin (#347): one dependency-free .ts file
@@ -416,13 +547,27 @@ function setupPi(): void {
  * the bundled source is absent (e.g. a dev checkout without the packaged
  * copy). The plugins directory may hold third-party files — the copy only
  * ever touches our own hicortex.ts name.
+ *
+ * #646: the bundled file speaks the opencode 2.x plugin API, which does not
+ * load on opencode 1.x. A detected 1.x binary therefore SKIPS the copy (an
+ * inert file would silently replace a working 1.x plugin) and prints the
+ * pin guidance instead; absent binary / 2.x / unparseable → copy as before.
  */
-function setupOpencode(): void {
+export function setupOpencode(): HarnessStep {
   const pluginSource = join(__dirname, "..", "opencode-plugin", "hicortex", "index.ts");
 
   if (!existsSync(pluginSource)) {
     console.log("  ⚠ opencode plugin not found in package — skipping opencode setup");
-    return;
+    return { written: [], note: "plugin NOT written — this package ships no opencode plugin (a dev checkout without the bundled copy)" };
+  }
+
+  const major = opencodeMajorVersion();
+  if (major === 1) {
+    console.log("  ⚠ opencode 1.x detected — skipping the opencode plugin copy (the bundled plugin needs opencode 2.x)");
+    console.log("    Your existing 1.x plugin (if installed) keeps working. To move to opencode 2.x memory:");
+    console.log("      • upgrade opencode to 2.x, then re-run `npx @gamaze/hicortex init`; or");
+    console.log("      • stay on 1.x with @gamaze/hicortex ≤ 0.28.x (the last version bundling the 1.x plugin).");
+    return { written: [], note: "plugin NOT written — opencode 1.x detected; the bundled plugin needs opencode 2.x (stay on ≤0.28.x for 1.x)" };
   }
 
   const pluginsDir = join(OPENCODE_CONFIG_DIR, "plugins");
@@ -432,6 +577,7 @@ function setupOpencode(): void {
   console.log(`  ✓ Copied opencode plugin to ${target}`);
 
   console.log("  → Restart opencode sessions to load the plugin (recall, identity, lessons, 9 tools)");
+  return { written: [target], note: `plugin copied to ${target} — restart opencode sessions to load it` };
 }
 
 // ---------------------------------------------------------------------------
@@ -439,11 +585,41 @@ function setupOpencode(): void {
 // ---------------------------------------------------------------------------
 
 /**
- * Offer to add the Hicortex stdio MCP entry to Claude Desktop's
+ * The terminal flow's Claude Desktop question (#381): the same non-interactive
+ * guard as the model menu (a piped "y" would still be read as consent, and an
+ * opt-in choice must never be auto-applied from what a script fed stdin),
+ * then the prompt. Resolves with the answer; the write is
+ * {@link writeClaudeDesktopEntry}, which the shared install step runs for both
+ * flows (here with the terminal's answer, in `init apply` with the answers
+ * file's).
+ */
+async function setupClaudeDesktop(serverUrl: string, authToken: string): Promise<boolean> {
+  const dir = desktopConfigDir();
+  if (!dir || !existsSync(dir)) return false; // no Claude Desktop on this machine
+
+  // Same non-interactive guard as promptModelDecision: a piped "y" would
+  // still be read as consent — an opt-in choice is never auto-applied.
+  if (!process.stdin.isTTY) {
+    console.log(
+      "  ⚠ Non-interactive stdin — Claude Desktop setup skipped; re-run `hicortex init` interactively to add it."
+    );
+    return false;
+  }
+
+  // No answer (Ctrl-D at the prompt) reads as the default, no.
+  const answer = answerText(await ask("Add the Hicortex MCP server to Claude Desktop? [y/N] ")).toLowerCase();
+  if (answer !== "y" && answer !== "yes") {
+    console.log("  → Claude Desktop left unchanged");
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Add the Hicortex stdio MCP entry to Claude Desktop's
  * claude_desktop_config.json (#381) — Desktop's only stdio MCP route, and a
- * file owned by ANOTHER app, which is why this step is OPT-IN (default No,
- * its own prompt after the batch actions) while the other harness setups
- * just run. The write itself is merge-safe + atomic + backed up (see
+ * file owned by ANOTHER app, which is why this step is OPT-IN (default No).
+ * The write itself is merge-safe + atomic + backed up (see
  * claude-desktop.ts); a malformed existing config is refused UNTOUCHED with
  * the hand-fix snippet printed. The entry is the `hicortex mcp` bridge with
  * an ABSOLUTE npx path (GUI apps don't inherit the shell PATH — a bare
@@ -452,24 +628,10 @@ function setupOpencode(): void {
  * and loopback bypasses auth). Never throws — every failure path is a
  * printed warning and init continues. No-ops when Desktop is not installed.
  */
-async function setupClaudeDesktop(serverUrl: string, authToken: string): Promise<void> {
+function writeClaudeDesktopEntry(serverUrl: string, authToken: string): HarnessStep {
   const dir = desktopConfigDir();
-  if (!dir || !existsSync(dir)) return; // no Claude Desktop on this machine
-
-  // Same non-interactive guard as persistLlmConfig: a piped/scripted init
-  // must not auto-apply an opt-in choice — a readline EOF would read as "".
-  if (!process.stdin.isTTY) {
-    console.log(
-      "  ⚠ Non-interactive stdin — Claude Desktop setup skipped; re-run `hicortex init` interactively to add it."
-    );
-    return;
-  }
-
-  const answer = (await ask("Add the Hicortex MCP server to Claude Desktop? [y/N] ")).toLowerCase();
-  if (answer !== "y" && answer !== "yes") {
-    console.log("  → Claude Desktop left unchanged");
-    return;
-  }
+  const notDetected: HarnessStep = { written: [], note: "not detected on this machine — nothing written" };
+  if (!dir || !existsSync(dir)) return notDetected;
 
   const configPath = join(dir, "claude_desktop_config.json");
 
@@ -479,7 +641,7 @@ async function setupClaudeDesktop(serverUrl: string, authToken: string): Promise
   if (!npxPath) {
     console.log("  ⚠ Could not locate a durable npx on this machine — nothing written.");
     printDesktopManualEntry(configPath, "<path-to-npx>", serverUrl, authToken);
-    return;
+    return { written: [], note: "NOT written — no durable npx found on this machine; the entry to add by hand was printed" };
   }
 
   // Remote targets carry the connection in env; loopback needs none.
@@ -498,12 +660,15 @@ async function setupClaudeDesktop(serverUrl: string, authToken: string): Promise
       console.log(`    Backup of the previous config: ${result.backupPath}`);
     }
     console.log("  → Fully quit and restart Claude Desktop to load it (Cmd+Q on macOS).");
-  } else if (result.status === "refused") {
+    return { written: [configPath], note: `MCP entry added to ${configPath} — fully quit and restart Claude Desktop to load it` };
+  }
+  if (result.status === "refused") {
     console.log(`  ✗ ${result.reason}`);
     printDesktopManualEntry(configPath, npxPath, serverUrl, authToken);
-  } else {
-    console.log(`  ⚠ Claude Desktop config write failed: ${result.reason} — nothing was changed.`);
+    return { written: [], note: `NOT written — the existing ${configPath} was refused untouched (${result.reason}); the entry to add by hand was printed` };
   }
+  console.log(`  ⚠ Claude Desktop config write failed: ${result.reason} — nothing was changed.`);
+  return { written: [], note: `NOT written — the config write failed (${result.reason}); nothing was changed` };
 }
 
 /**
@@ -543,16 +708,22 @@ export function readPreviousServerUrl(configPath: string): string | undefined {
   return undefined;
 }
 
-export function setupHermes(serverUrl: string, authToken: string, previousServerUrl?: string): void {
+export function setupHermes(
+  serverUrl: string,
+  authToken: string,
+  previousServerUrl?: string,
+  opts: { revealToken?: boolean } = {},
+): HarnessStep {
   const pluginSource = join(__dirname, "..", "hermes-plugin", "hicortex");
 
   if (!existsSync(pluginSource)) {
     console.log("  ⚠ Hermes plugin not found in package — skipping Hermes setup");
-    return;
+    return { written: [], note: "plugin NOT written — this package ships no Hermes plugin (a dev checkout without the bundled copy)" };
   }
 
   const pluginsDir = join(HERMES_HOME, "plugins", "hicortex");
   mkdirSync(pluginsDir, { recursive: true });
+  const written: string[] = [];
 
   // If the plugin was installed via `hermes plugins install` (a git checkout
   // that actually contains the plugin — .git alone could be an empty/partial
@@ -572,7 +743,9 @@ export function setupHermes(serverUrl: string, authToken: string, previousServer
       if (f === "config.json") continue;
       const src = join(pluginSource, f);
       if (statSync(src).isFile()) {
-        copyFileSync(src, join(pluginsDir, f));
+        const dest = join(pluginsDir, f);
+        copyFileSync(src, dest);
+        written.push(dest);
       }
     }
     console.log(`  ✓ Copied Hermes plugin to ${pluginsDir}`);
@@ -590,7 +763,7 @@ export function setupHermes(serverUrl: string, authToken: string, previousServer
   // `hermes memory setup` routes it to $HERMES_HOME/.env, and localhost
   // bypasses auth entirely.
   const stripTrailingSlash = (v: string): string => v.replace(/\/+$/, "");
-  const localDefaults = [`http://localhost:${DEFAULT_PORT}`, `http://127.0.0.1:${DEFAULT_PORT}`];
+  const localDefaults = [`http://localhost:${DEFAULT_SERVER_PORT}`, `http://127.0.0.1:${DEFAULT_SERVER_PORT}`];
   // Normalize before comparing (trailing-slash variants of the same URL must
   // not read as user-set — the client flow strips, the env-var flow does not).
   const normalizedPrevious = previousServerUrl ? stripTrailingSlash(previousServerUrl) : undefined;
@@ -626,6 +799,7 @@ export function setupHermes(serverUrl: string, authToken: string, previousServer
   }
   try {
     writeFileSync(configPath, JSON.stringify(config, null, 2));
+    written.push(configPath);
     console.log(keptExistingUrl ? `  ℹ Plugin config stays on ${config.hicortex_url}` : `  ✓ Plugin config → ${config.hicortex_url}`);
   } catch (e) {
     console.log(`  ⚠ Could not write plugin config (${e instanceof Error ? e.message : e}) — Hermes setup skipped config pre-fill`);
@@ -650,6 +824,7 @@ export function setupHermes(serverUrl: string, authToken: string, previousServer
       try { rmSync(symlinkPath, { recursive: true, force: true }); } catch { /* not present */ }
       try {
         symlinkSync(pluginsDir, symlinkPath);
+        written.push(symlinkPath);
       } catch (e) {
         console.log(`  ⚠ Symlink failed for ${profile} (${e instanceof Error ? e.message : e}) — copy manually if needed`);
       }
@@ -661,9 +836,11 @@ export function setupHermes(serverUrl: string, authToken: string, previousServer
   // config with its own YAML-aware writer (routing the token to .env).
   // The token is PRINTED here for the remote case (the user's own terminal —
   // same visibility as `hicortex status`); Hermes has no non-interactive
-  // setup path, so one paste is the floor. When a user-set URL was KEPT, the
-  // token hint names that server's token requirement instead (this install's
-  // token belongs to a different server).
+  // setup path, so one paste is the floor. A token handed to init via
+  // --token-file/--token-stdin is NOT echoed (revealToken: false, #670): the
+  // user already has it, and an agent's transcript must not. When a user-set
+  // URL was KEPT, the token hint names that server's token requirement
+  // instead (this install's token belongs to a different server).
   console.log("  → Activate with:  hermes memory setup hicortex");
   if (existsSync(profilesDir)) {
     console.log("    Run once per profile if you use Hermes profiles.");
@@ -671,12 +848,20 @@ export function setupHermes(serverUrl: string, authToken: string, previousServer
   if (keptExistingUrl) {
     console.log("    The kept URL's server needs ITS token — run `hicortex status` on that machine if you don't have it.");
   } else if (authToken) {
-    console.log(`    When prompted for the token, paste:  ${authToken}`);
+    if (opts.revealToken === false) {
+      console.log("    When prompted for the token, paste the token you gave init (--token-file / --token-stdin).");
+    } else {
+      console.log(`    When prompted for the token, paste:  ${authToken}`);
+    }
     console.log("    (stored by Hermes in $HERMES_HOME/.env — never in the plugin's config.json)");
   } else {
     console.log("    Local server: leave the token blank — localhost bypasses auth.");
   }
   console.log("    Installed Hermes AFTER Hicortex? Re-running `npx @gamaze/hicortex init` redoes this step.");
+  return {
+    written,
+    note: `plugin at ${pluginsDir} (config → ${config.hicortex_url as string}); activate with \`hermes memory setup\` (select 'hicortex'), then restart the gateway(s)`,
+  };
 }
 
 /**
@@ -780,81 +965,25 @@ function mergeByKey(candidates: ApiKeyCandidate[]): ApiKeyCandidate[] {
  * True when an LLM is already persisted and `init` must NOT re-run provider
  * selection: a named backend (llmBackend) or a flat baseUrl+apiKey pair.
  * (The nested `models` per-tier block was removed in #231 — one model serves
- * all phases, configured via the flat `llm*` keys only.)
+ * all phases, configured via the flat `llm*` keys only.) The rule itself
+ * lives in install-questions.ts so the interview flow applies the same one.
  */
 export function isLlmConfigured(config: Record<string, unknown>): boolean {
-  return Boolean(config.llmBackend || (config.llmApiKey && config.llmBaseUrl));
+  return isModelConfigured(config);
 }
 
 /**
- * Detect or ask for LLM config and persist to ~/.hicortex/config.json.
- * The daemon can't inherit shell env vars, so we persist here.
- * LLM choice is always user-controlled: candidates are detected and presented
- * as a numbered list; the user picks one. Nothing is auto-applied.
- * If the user cancels, the server runs recall-only (no LLM).
+ * Detect the model sources on this machine — the I/O half of the model
+ * question (#670): Ollama's model list, the Claude CLI binary, and every API
+ * key the other harnesses already hold (env vars, Hermes' .env, Claude Code's
+ * settings env block, OpenClaw's auth profiles). Detection only — a key is
+ * never applied, never printed; `buildModelOptions` turns this into the
+ * option list both flows share.
  */
-export async function persistLlmConfig(configPath: string = join(HICORTEX_HOME, "config.json")): Promise<void> {
-  // Strict load: a malformed existing config throws here — NEVER wiped to a
-  // stub (the 0.16.x BLOCKER). ENOENT seeds {} (fresh install).
-  const { config } = loadConfigStrict(configPath);
+function detectModelCandidates(): ModelDetection {
+  const { findClaudeBinary } = require("./llm.js") as typeof import("./llm.js");
 
-  // Don't overwrite if LLM config already persisted (incl. a nested-only config).
-  if (isLlmConfigured(config)) {
-    console.log(`  ✓ LLM config already configured`);
-    return;
-  }
-
-  // -------------------------------------------------------------------------
-  // Detect candidates from all harnesses on this machine
-  // -------------------------------------------------------------------------
-  const { findClaudeBinary } = await import("./llm.js");
-
-  type Option = { label: string; save: () => Promise<void> | void; recommended?: boolean };
-  const options: Option[] = [];
-
-  // 1. Ollama local models (LOCAL)
-  const ollamaModels = detectOllamaModels();
-  if (ollamaModels.length > 0) {
-    const best = ollamaModels[0]; // already sorted by size desc
-    const goodEnough = best.sizeGb >= 7;
-    options.push({
-      label: `Ollama ${best.name} (local${best.sizeGb ? `, ${best.sizeGb}GB` : ""}${goodEnough ? "" : ", small model"}) [LOCAL]`,
-      recommended: goodEnough,
-      save: () => {
-        config.llmBackend = "ollama";
-        config.llmBaseUrl = "http://localhost:11434";
-        config.llmModel = best.name;
-        saveConfig(configPath, config);
-      },
-    });
-    for (const m of ollamaModels.slice(1, 3)) {
-      options.push({
-        label: `Ollama ${m.name} (local${m.sizeGb ? `, ${m.sizeGb}GB` : ""}) [LOCAL]`,
-        save: () => {
-          config.llmBackend = "ollama";
-          config.llmBaseUrl = "http://localhost:11434";
-          config.llmModel = m.name;
-          saveConfig(configPath, config);
-        },
-      });
-    }
-  }
-
-  // 2. Claude CLI binary (CLOUD — subscription)
-  const claudePath = findClaudeBinary();
-  if (claudePath) {
-    options.push({
-      label: `Claude CLI — ${claudePath} (subscription, cloud)`,
-      recommended: ollamaModels.length === 0,
-      save: () => {
-        config.llmBackend = "claude-cli";
-        saveConfig(configPath, config);
-      },
-    });
-  }
-
-  // 3. API key candidates: collect from all harness sources, then dedup.
-  const apiKeyCandidates: ApiKeyCandidate[] = [];
+  const keyCandidates: ApiKeyCandidate[] = [];
 
   // Helper: note a detected key from a given source
   function noteKey(
@@ -865,7 +994,7 @@ export async function persistLlmConfig(configPath: string = join(HICORTEX_HOME, 
     model?: string
   ): void {
     if (!key) return;
-    apiKeyCandidates.push({ key, provider, baseUrl, sources: [sourceLabel], model });
+    keyCandidates.push({ key, provider, baseUrl, sources: [sourceLabel], model });
   }
 
   // Process env vars (detection only — not silent defaults)
@@ -922,101 +1051,118 @@ export async function persistLlmConfig(configPath: string = join(HICORTEX_HOME, 
     noteKey(ocLlm.apiKey, ocLlm.provider, ocLlm.baseUrl, "detected in OpenClaw config, cloud", ocLlm.model);
   }
 
-  // Deduplicate by (provider, key) and build options
-  for (const candidate of mergeByKey(apiKeyCandidates)) {
-    const sourceStr = candidate.sources.join(", ");
-    const modelStr = candidate.model ? ` — ${candidate.model}` : "";
-    options.push({
-      label: `${candidate.provider}${modelStr} (${sourceStr})`,
-      save: () => {
-        config.llmApiKey = candidate.key;
-        config.llmBaseUrl = candidate.baseUrl;
-        config.llmProvider = candidate.provider;
-        if (candidate.model) config.llmModel = candidate.model;
-        saveConfig(configPath, config);
-      },
-    });
+  return {
+    ollamaModels: detectOllamaModels(),
+    claudeBinary: findClaudeBinary(),
+    keyCandidates: mergeByKey(keyCandidates),
+  };
+}
+
+/**
+ * The terminal flow's model question (#670): the numbered menu, built from
+ * the SAME option list `init plan` renders, and the choice. Returns the
+ * decision — the caller hands it to executeInstall, which writes it and
+ * prints the outcome (so the terminal prints what it always printed, where it
+ * always printed it). The non-interactive guard is here: a piped/scripted
+ * init must never auto-apply a model.
+ */
+async function promptModelDecision(): Promise<ModelDecision> {
+  const { config } = loadConfigStrict(join(HICORTEX_HOME, "config.json"));
+
+  // Don't overwrite if LLM config already persisted (incl. a nested-only config).
+  if (isLlmConfigured(config)) {
+    return { kind: "keep" };
   }
 
-  // 4. Manual entry (always available)
-  options.push({
-    label: "Enter provider manually (API key required)",
-    save: async () => {
-      console.log("\n  Providers: Anthropic, OpenAI, Google, OpenRouter, or any OpenAI-compatible endpoint");
-      const baseUrl = await ask("  Provider base URL: ");
-      if (!baseUrl) {
-        console.log("  Cancelled — server will run recall-only until you re-run init.");
-        return;
-      }
-      const apiKey = await ask("  API key: ");
-      if (!apiKey) {
-        console.log("  Cancelled — server will run recall-only until you re-run init.");
-        return;
-      }
-      const model = await ask("  Model name (optional): ");
-      config.llmApiKey = apiKey;
-      config.llmBaseUrl = baseUrl;
-      if (model) config.llmModel = model;
-      saveConfig(configPath, config);
-    },
-  });
+  const options = buildModelOptions(detectModelCandidates());
 
-  // 5. Skip / recall-only (always available)
-  options.push({
-    label: "Skip — run recall-only for now (configure later with: npx @gamaze/hicortex init)",
-    save: () => {
-      // Intentionally leave no LLM config — server starts recall-only.
-    },
-  });
-
-  // -------------------------------------------------------------------------
-  // Always prompt — never auto-apply even if exactly one candidate detected
-  // -------------------------------------------------------------------------
-
-  // Non-interactive stdin (piped/scripted init): a readline EOF resolves as ""
-  // and would silently select the recommended default — an auto-apply. LLM
-  // choice is user-controlled by design: skip instead.
+  // Non-interactive stdin (piped/scripted init): a piped answer is still read
+  // as an answer, and a model choice must never be auto-applied from what a
+  // script fed stdin. LLM choice is user-controlled by design: skip instead.
+  // (End of input itself is NO_ANSWER, not "" — see ask.ts.)
   if (!process.stdin.isTTY) {
-    console.log(
-      "  ⚠ Non-interactive stdin — skipping LLM selection (user-controlled by design).\n" +
-      "    The server runs recall-only until you configure an LLM: re-run `hicortex init`\n" +
-      "    interactively, or set llmBackend/llmBaseUrl/llmApiKey in ~/.hicortex/config.json.",
-    );
-    return;
+    return { kind: "skip", reason: "non-interactive" };
   }
 
-  const recommendedIdx = options.findIndex(o => o.recommended);
-  const defaultIdx = recommendedIdx >= 0 ? recommendedIdx : 0;
+  const defaultIdx = defaultModelIndex(options);
 
   console.log("\n  LLM for nightly distillation and consolidation:\n");
   if (options.length === 2) {
     // Only "manual" and "skip" — nothing detected
     console.log("  No LLM detected automatically on this machine.");
   }
-  for (let i = 0; i < options.length; i++) {
-    const marker = i === defaultIdx ? " (recommended)" : "";
-    console.log(`    ${i + 1}. ${options[i].label}${marker}`);
-  }
+  for (const line of formatModelMenu(options)) console.log(line);
 
   const choice = await ask(`\n  Choice [${defaultIdx + 1}]: `);
-  const selectedIdx = choice.trim() ? parseInt(choice.trim(), 10) - 1 : defaultIdx;
+  // No answer (stdin closed — Ctrl-D at the prompt) must NOT select the
+  // default: a model choice is never auto-applied, so it takes the
+  // invalid-choice path below.
+  const selectedIdx = choice === NO_ANSWER ? NaN : choice.trim() ? parseInt(choice.trim(), 10) - 1 : defaultIdx;
 
   if (isNaN(selectedIdx) || selectedIdx < 0 || selectedIdx >= options.length) {
-    console.log("  Invalid choice — server will run recall-only until you re-run init.");
+    return { kind: "skip", reason: "invalid" };
+  }
+
+  const selected = options[selectedIdx];
+  if (selected.kind === "skip") {
+    // The person chose recall-only — an explicit skip (it removes a configured model).
+    return { kind: "skip", reason: "skip" };
+  }
+  if (selected.kind === "openai-compatible") {
+    console.log("\n  Providers: Anthropic, OpenAI, Google, OpenRouter, or any OpenAI-compatible endpoint");
+    // No answer (stdin closed) is "" here — the existing cancel/missing paths.
+    const baseUrl = answerText(await ask("  Provider base URL: "));
+    if (!baseUrl) {
+      return { kind: "skip", reason: "cancelled" };
+    }
+    const apiKey = answerText(await ask("  API key: "));
+    if (!apiKey) {
+      return { kind: "skip", reason: "cancelled" };
+    }
+    const model = answerText(await ask("  Model name (optional): "));
+    return { kind: "apply", option: selected, fields: { baseUrl, apiKey, model: model || undefined } };
+  }
+  return { kind: "apply", option: selected };
+}
+
+/**
+ * Detect or ask for LLM config and persist to ~/.hicortex/config.json.
+ * The daemon can't inherit shell env vars, so we persist here.
+ * LLM choice is always user-controlled: candidates are detected and presented
+ * as a numbered list; the user picks one. Nothing is auto-applied.
+ * If the user cancels, the server runs recall-only (no LLM).
+ *
+ * The interactive model phase as one call (kept exported for the writer-chain
+ * tests): strict load → ask → apply → print. runInit itself splits these so
+ * the apply and the outcome line ride inside executeInstall, shared with
+ * `init apply` (#670).
+ */
+export async function persistLlmConfig(configPath: string = join(HICORTEX_HOME, "config.json")): Promise<void> {
+  // Strict load: a malformed existing config throws here — NEVER wiped to a
+  // stub (the 0.16.x BLOCKER). ENOENT seeds {} (fresh install).
+  const { config } = loadConfigStrict(configPath);
+  if (isLlmConfigured(config)) {
+    console.log(`  ✓ LLM config already configured`);
     return;
   }
+  const decision = await promptModelDecision();
+  applyModelDecisionToConfig(configPath, decision);
+  for (const line of modelOutcomeLines(decision)) console.log(line);
+}
 
-  await options[selectedIdx].save();
-
-  const selectedLabel = options[selectedIdx].label;
-  if (selectedLabel.startsWith("Skip")) {
-    console.log(
-      "  No LLM configured — server will run recall-only (search/lessons/recent work).\n" +
-      "  To enable capture and consolidation later, run: npx @gamaze/hicortex init"
-    );
-  } else {
-    console.log(`  ✓ LLM configured: ${selectedLabel}`);
-  }
+/**
+ * Write a model decision into config.json through the strict loader (a
+ * malformed existing config throws — the 0.16.x BLOCKER contract) and print
+ * the outcome line. The ONE write site for the model keys: both flows'
+ * decisions land here, so they write the same keys in the same shape.
+ */
+function applyModelDecisionToConfig(configPath: string, decision: ModelDecision): void {
+  // Only an explicit choice or an explicit skip touches the file; "keep" and
+  // the terminal menu's no-choice exits leave it alone (no write at all).
+  if (decision.kind === "keep" || (decision.kind === "skip" && decision.reason !== "skip")) return;
+  const { config } = loadConfigStrict(configPath);
+  applyModelDecision(config, decision);
+  saveConfig(configPath, config);
 }
 
 function detectOllamaModels(): Array<{ name: string; sizeGb: number }> {
@@ -1384,7 +1530,7 @@ function clearAgentNameConfig(configPath: string): void {
  */
 export function writeClientConfig(
   configPath: string,
-  overrides: { serverUrl: string; authToken?: string },
+  overrides: { serverUrl: string; authToken?: string; clients?: string[] },
   agentNameDecision?: { write: boolean; value: string | null; clear?: boolean },
 ): { config: Record<string, unknown> } {
   const { config } = loadConfigStrict(configPath);
@@ -1392,6 +1538,10 @@ export function writeClientConfig(
   config.mode = "client";
   config.serverUrl = overrides.serverUrl;
   if (overrides.authToken) config.authToken = overrides.authToken;
+  // The harnesses this install connected (#664 item 6 / #670): what `doctor`
+  // later checks "connected" against. Always the full chosen set — a re-run
+  // with a narrower list narrows it, so the file never claims more than is true.
+  if (overrides.clients) config.clients = overrides.clients;
 
   if (agentNameDecision) {
     if (agentNameDecision.clear) {
@@ -1408,6 +1558,21 @@ export function writeClientConfig(
 
   saveConfig(configPath, config);
   return { config };
+}
+
+/**
+ * Record the harnesses this install connected (`clients` in config.json,
+ * server mode — the client path sets it inside writeClientConfig). The list
+ * is what `doctor` checks "connected" against, so it is always REPLACED with
+ * the set this run set up: a re-run with a narrower list must not leave the
+ * file claiming a harness that was skipped. Routes through loadConfigStrict
+ * (a malformed existing config throws — never wiped). Prints nothing: the
+ * terminal flow's output is unchanged (#670).
+ */
+export function persistClients(configPath: string, clients: string[]): void {
+  const { config } = loadConfigStrict(configPath);
+  config.clients = [...clients];
+  saveConfig(configPath, config);
 }
 
 /**
@@ -1508,22 +1673,46 @@ export function getPackageSpec(configDir: string = HICORTEX_HOME): string {
   return "@gamaze/hicortex";
 }
 
-function installDaemon(): boolean {
+/**
+ * Say where the server listens (#664): every interface, by default — the help
+ * text used to claim 127.0.0.1. Not an exposure (remote callers need the
+ * token; localhost bypasses it), but the operator is told once, right after
+ * the server is in place. `indent` matches the surrounding output block.
+ */
+function printBindDisclosure(indent: string): void {
+  console.log(
+    `${indent}→ The server listens on ${DEFAULT_BIND_HOST}:${DEFAULT_SERVER_PORT} (every interface). ` +
+      `Remote access requires the auth token; localhost bypasses it.`,
+  );
+}
+
+/**
+ * Outcome of installing one supervisor unit (the daemon, the nightly timer).
+ * A failure carries `manualCommand` — what runs the unit's job by hand — so
+ * the final summary can name the fix. The installer prints the specific error
+ * when it happens; this carries the FACT to the summary and the exit code
+ * (#664/#670: a failed install used to end in `✓ setup complete`, exit 0).
+ * `files` are the unit files written (they are written even when the enable
+ * fails — a PATH fix + reload recovers without re-init), for the RESULT block.
+ */
+type UnitInstallResult = { ok: true; files: string[] } | { ok: false; manualCommand: string; files: string[] };
+
+function installDaemon(): UnitInstallResult {
   const os = platform();
   const binaryArgs = resolveBinaryArgs();
   // #276: verify the supervisor can actually run (node resolvable on the
   // generated PATH) before writing the plist/unit — turns a silent DOA into a
   // loud install-time warning.
   verifySupervisorRuntime(binaryArgs);
+  // The by-hand fallback: what the unsupported-platform branch has always
+  // told the user to run, and now also the fix for a failed supervisor install.
+  const manualCommand = [...binaryArgs, "server"].join(" ");
 
-  if (os === "darwin") {
-    return installLaunchd(binaryArgs);
-  } else if (os === "linux") {
-    return installSystemd(binaryArgs);
-  } else {
-    console.log(`  ⚠ Unsupported platform: ${os}. Start the server manually: ${[...binaryArgs, "server"].join(" ")}`);
-    return false;
+  if (os !== "darwin" && os !== "linux") {
+    console.log(`  ⚠ Unsupported platform: ${os}. Start the server manually: ${manualCommand}`);
+    return { ok: false, manualCommand, files: [] };
   }
+  return os === "darwin" ? installLaunchd(binaryArgs) : installSystemd(binaryArgs);
 }
 
 function findNpxPath(): string {
@@ -1633,6 +1822,14 @@ function verifySupervisorRuntime(binaryArgs: string[]): void {
   }
 }
 
+/** What installing one CC hook did (#670): wrote it, found it already there, or skipped (malformed settings). */
+export type HookInstallStatus = "installed" | "already" | "skipped";
+export interface HookInstall {
+  event: string;
+  subcommand: string;
+  status: HookInstallStatus;
+}
+
 /**
  * Install (or verify) the CC SessionStart hook that runs the canonical command
  * `hicortex learnings-identity` (aliased as the legacy `lessons-context`,
@@ -1650,8 +1847,8 @@ function verifySupervisorRuntime(binaryArgs: string[]): void {
  *
  * @param settingsPath Override for the settings.json path (used in tests; defaults to CC_SETTINGS).
  */
-export function installSessionStartHook(settingsPath?: string): void {
-  installCcHook("SessionStart", "learnings-identity", 10, settingsPath, ["lessons-context"]);
+export function installSessionStartHook(settingsPath?: string): HookInstall {
+  return installCcHook("SessionStart", "learnings-identity", 10, settingsPath, ["lessons-context"]);
 }
 
 /**
@@ -1660,9 +1857,11 @@ export function installSessionStartHook(settingsPath?: string): void {
  * (per-session dedup reset — the CLI dispatches on the payload's
  * hook_event_name, so one command serves both events).
  */
-export function installRecallHooks(settingsPath?: string): void {
-  installCcHook("UserPromptSubmit", "recall-hook", 3, settingsPath);
-  installCcHook("SessionStart", "recall-hook", 3, settingsPath);
+export function installRecallHooks(settingsPath?: string): HookInstall[] {
+  return [
+    installCcHook("UserPromptSubmit", "recall-hook", 3, settingsPath),
+    installCcHook("SessionStart", "recall-hook", 3, settingsPath),
+  ];
 }
 
 /**
@@ -1681,7 +1880,7 @@ function installCcHook(
   timeout: number,
   settingsPath?: string,
   aliases: string[] = [],
-): void {
+): HookInstall {
   const targetPath = settingsPath ?? CC_SETTINGS;
   const binaryArgs = resolveBinaryArgs();
   // e.g. "/path/to/hicortex learnings-identity" or "npx -y @gamaze/hicortex recall-hook"
@@ -1696,7 +1895,7 @@ function installCcHook(
       console.log(`  ⚠ ${targetPath} exists but is not valid JSON — skipping ${eventName} hook.`);
       console.log(`    Fix the file, then re-run init, or add the hook manually:`);
       console.log(`    command: "${command}"`);
-      return;
+      return { event: eventName, subcommand, status: "skipped" };
     }
   }
 
@@ -1733,7 +1932,7 @@ function installCcHook(
 
   if (alreadyInstalled) {
     console.log(`  ✓ ${eventName} hook (${subcommand}) already installed`);
-    return;
+    return { event: eventName, subcommand, status: "already" };
   }
 
   entries.push({
@@ -1743,6 +1942,7 @@ function installCcHook(
   mkdirSync(dirname(targetPath), { recursive: true });
   writeFileSync(targetPath, JSON.stringify(settings, null, 2));
   console.log(`  ✓ Installed ${eventName} hook: ${command}`);
+  return { event: eventName, subcommand, status: "installed" };
 }
 
 /**
@@ -1754,7 +1954,7 @@ function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function installLaunchd(binaryArgs: string[]): boolean {
+function installLaunchd(binaryArgs: string[]): UnitInstallResult {
   const plistDir = join(homedir(), "Library", "LaunchAgents");
   const plistPath = join(plistDir, "com.gamaze.hicortex.plist");
   const logPath = join(HICORTEX_HOME, "server.log");
@@ -1805,14 +2005,14 @@ ${programArgs}
     try { execSync(`launchctl unload ${plistPath} 2>/dev/null`); } catch { /* not loaded */ }
     execSync(`launchctl load ${plistPath}`);
     console.log(`  ✓ Installed launchd daemon: ${plistPath}`);
-    return true;
+    return { ok: true, files: [plistPath] };
   } catch (err) {
     console.error(`  ✗ Failed to load launchd plist: ${err}`);
-    return false;
+    return { ok: false, manualCommand: [...binaryArgs, "server"].join(" "), files: [plistPath] };
   }
 }
 
-function installSystemd(binaryArgs: string[]): boolean {
+function installSystemd(binaryArgs: string[]): UnitInstallResult {
   const unitDir = join(homedir(), ".config", "systemd", "user");
   const servicePath = join(unitDir, "hicortex.service");
 
@@ -1843,34 +2043,46 @@ WantedBy=default.target
     execSync("systemctl --user daemon-reload");
     execSync("systemctl --user enable --now hicortex.service");
     console.log(`  ✓ Installed systemd service: ${servicePath}`);
-    return true;
+    return { ok: true, files: [servicePath] };
   } catch (err) {
     console.error(`  ✗ Failed to enable systemd service: ${err}`);
-    return false;
+    return { ok: false, manualCommand: [...binaryArgs, "server"].join(" "), files: [servicePath] };
   }
-}
-
-// ---------------------------------------------------------------------------
-// Interactive prompt
-// ---------------------------------------------------------------------------
-
-async function ask(question: string): Promise<string> {
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  return new Promise((resolve) => {
-    rl.question(question, (answer) => {
-      rl.close();
-      resolve(answer.trim());
-    });
-  });
 }
 
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
+/**
+ * Run `init` — the terminal flow. Resolves with the process exit code (0 =
+ * ok) rather than calling process.exit(): cli.ts sets `process.exitCode`, so
+ * stdout — a pipe when an agent runs the CLI — is flushed before the process
+ * goes (#664/#670).
+ *
+ * The flow is detect → report → actions → Continue? → the interactive
+ * answers (the model menu, the Claude Desktop question) → executeInstall —
+ * the SAME install steps `init apply` runs (#670). The printed lines are
+ * today's; what changed is where the decisions come from.
+ */
 export async function runInit(
-  options: { serverUrl?: string; agentName?: string; repairConfig?: boolean } = {}
-): Promise<void> {
+  options: {
+    serverUrl?: string;
+    agentName?: string;
+    repairConfig?: boolean;
+    /** Client mode: read the server's auth token from this file (#664/#670). */
+    tokenFile?: string;
+    /** Client mode: read the server's auth token from all of stdin (#664/#670). */
+    tokenStdin?: boolean;
+    /**
+     * Only these harnesses are set up (#664 item 6): a comma list of
+     * claude-code, hermes, pi, opencode, openclaw — Claude Code included only
+     * when listed. Unset = today's default (every detected harness + Claude
+     * Code). Validated here, before anything runs: a bad id is a usage error.
+     */
+    clients?: string;
+  } = {}
+): Promise<number> {
   // --repair-config: quarantine a malformed config.json BEFORE any writer runs,
   // so the strict loaders see ENOENT and rebuild instead of throwing. Must come
   // first — every writer downstream loads through loadConfigStrict.
@@ -1879,15 +2091,42 @@ export async function runInit(
     // CR warning 2 (#271): repair-config is a plausible post-upgrade recovery
     // action, so it MUST (re)write the localhost-bypass marker itself — defensive
     // against a future early-return in this block. The full-init path writes it
-    // again at line ~1615 (idempotent: same content, returns false the second
-    // time). Never written in hosted mode (the boot assertion refuses to start
-    // with the marker present).
+    // again inside executeInstall (idempotent: same content, returns false the
+    // second time). Never written in hosted mode (the boot assertion refuses
+    // to start with the marker present).
     writeLocalhostBypassMarker(HICORTEX_HOME);
   }
 
+  // The token flags are client-mode inputs: a local server mints its own
+  // token, so without --server they are a mistake — say so before any write.
+  if ((options.tokenFile !== undefined || options.tokenStdin) && !options.serverUrl) {
+    console.error("[hicortex] init: --token-file / --token-stdin go with --server <url> (client mode).");
+    return 1;
+  }
+
+  // --clients: resolve the harness set up front so a typo is loud and the
+  // report below can describe what WILL be set up.
+  let chosen: HarnessId[] | undefined;
+  if (options.clients !== undefined) {
+    const parsed = parseHarnessList(options.clients);
+    if (!parsed.ok) {
+      console.error(`[hicortex] init: ${parsed.error}`);
+      return 1;
+    }
+    if (parsed.harnesses.length === 0) {
+      console.error(`[hicortex] init: --clients needs at least one harness — the ids are ${HARNESS_IDS.join(", ")}.`);
+      return 1;
+    }
+    chosen = parsed.harnesses;
+  }
+
   if (options.serverUrl) {
-    await runClientInit(options.serverUrl, options.agentName);
-    return;
+    const supplied = await resolveClientToken(options);
+    if ("error" in supplied) {
+      console.error(`  ✗ ${supplied.error}`);
+      return 1;
+    }
+    return runClientInit(options.serverUrl, options.agentName, supplied.token, chosen, supplied.token !== undefined);
   }
 
   console.log("Hicortex — Setup for Claude Code\n");
@@ -1918,310 +2157,301 @@ export async function runInit(
   if (d.localServer) {
     serverUrl = d.localServerUrl!;
     console.log(`Using existing local server at ${serverUrl}`);
+    printBindDisclosure("");
   } else if (d.remoteServer) {
     serverUrl = d.remoteServerUrl!;
     console.log(`Using remote server at ${serverUrl}`);
   } else {
-    serverUrl = `http://127.0.0.1:${DEFAULT_PORT}`;
+    serverUrl = `http://127.0.0.1:${DEFAULT_SERVER_PORT}`;
     console.log("No running server found. Will install a local daemon.");
   }
   console.log();
 
-  // Phase 2.5: Actions summary
+  // The harness set: today's default is every detected harness + Claude
+  // Code; --clients narrows it to the listed ones (#664 item 6).
+  const harnesses = chosen ?? defaultHarnesses(harnessDetected(d));
+  const cc = harnesses.includes("claude-code");
+
+  // Phase 2.5: Actions summary (today's lines, in today's order, for the
+  // default set — derived from the chosen harnesses so --clients is truthful)
   const actions: string[] = [];
   if (!d.localServer && !d.remoteServer) actions.push("Install Hicortex server daemon");
-  if (!d.ccMcpRegistered) actions.push("Register MCP server in CC settings");
-  if (d.hermesFound) actions.push("Install Hermes plugin + configure");
-  if (d.piFound) actions.push("Install Pi extension");
-  if (d.opencodeFound) actions.push("Install opencode plugin");
-  actions.push("Install SessionStart hook (query-time lessons)");
+  if (cc && !d.ccMcpRegistered) actions.push("Register MCP server in CC settings");
+  if (harnesses.includes("hermes")) actions.push("Install Hermes plugin + configure");
+  if (harnesses.includes("pi")) actions.push("Install Pi extension");
+  if (harnesses.includes("opencode")) actions.push("Install opencode plugin");
+  if (cc) actions.push("Install SessionStart hook (query-time lessons)");
 
-  if (actions.length === 0) {
+  if (actions.length === 0 && chosen === undefined) {
     console.log("Everything is already configured. Nothing to do.");
-    return;
+    return 0;
   }
 
   console.log("Actions:");
   actions.forEach((a) => console.log(`  - ${a}`));
   console.log();
 
+  // Claude Code is not installed, yet its config (the ~/.claude.json MCP
+  // entry, the ~/.claude/settings.json hooks) is written anyway so everything
+  // is ready when it is — disclosed here (#664/#670: a Hermes-only visitor
+  // used to get Claude Code files without being told). Only when Claude Code
+  // is in fact being set up; the choice is `--clients` or the interview flow.
+  if (!d.ccFound && cc) {
+    console.log(
+      "  ℹ Claude Code is not installed on this machine. Its config (~/.claude.json, ~/.claude/settings.json)",
+    );
+    console.log("    will be written anyway so the MCP server and hooks are ready when it is installed.");
+    console.log("    To choose which harnesses to connect: `hicortex init plan`, then `hicortex init apply`.");
+    console.log();
+  }
+
+  // No answer — stdin closed before anyone answered, the normal condition in
+  // an agent tool shell — is CANCEL, never consent; so is an explicit `n`. An
+  // explicit empty line is a real answer (accept the default) and proceeds.
+  // Both cancel paths exit 1: nothing was installed, and the exit code says so.
   const answer = await ask("Continue? [Y/n] ");
-  if (answer.toLowerCase() === "n") {
-    console.log("Cancelled.");
-    return;
+  if (answer === NO_ANSWER || answer.toLowerCase() === "n") {
+    console.log("Cancelled — nothing was installed.");
+    if (answer === NO_ANSWER) {
+      console.log("  (stdin ended before an answer — run init in a terminal to confirm interactively)");
+    }
+    return 1;
   }
 
   console.log();
 
-  // Phase 3: Execute
-  // Persist LLM config for the daemon
-  await persistLlmConfig();
+  // Phase 3: Execute. The model question is the terminal's own (the numbered
+  // menu), asked exactly where it always was; the decision then rides into
+  // the shared install steps, which write it and print the outcome. Claude
+  // Desktop is asked inside the steps, after the batch actions — today's
+  // position — through the callback.
+  const model = await promptModelDecision();
+  const outcome = await executeInstall(
+    { mode: "server", serverUrl, model, harnesses, claudeDesktop: false },
+    installFacts(d),
+    {
+      revealToken: true,
+      agentName: options.agentName,
+      askClaudeDesktop: (url, token) => setupClaudeDesktop(url, token),
+    },
+  );
+  // An aborted run printed its error and stopped (an invalid --agent-name):
+  // exit 1 with nothing after it, as before.
+  if (outcome.aborted) return 1;
 
-  // Generate and persist auth token (upgrade-safe: never overwrites existing token).
-  const configPath = join(HICORTEX_HOME, "config.json");
-  const { token: authToken, generated: tokenGenerated } = persistAuthToken(configPath);
-  if (tokenGenerated) {
-    console.log(`\n  Auth token for clients: ${authToken}`);
-    console.log(`  (stored in ~/.hicortex/config.json — also shown by \`hicortex status\`)\n`);
-  } else {
-    console.log(`  ✓ Auth token already configured`);
-  }
-
-  // Stable per-install agent id (attribution on captured memories; survives
-  // renames). Generated once, never rotated — same non-clobber philosophy as
-  // the auth token. Goes through ensureAndPersistAgentId (hardened wrapper:
-  // throws on a malformed existing config instead of swallowing + wiping, and
-  // saves ONLY when a new id was generated). persistAuthToken above already
-  // ensured config.json exists by this point. The client path shares the SAME
-  // loadConfigStrict discipline via writeClientConfig — it throws on a malformed
-  // existing config too (ENOENT builds a fresh client config), so no path in
-  // init silently wipes config.json anymore.
-  const agentIdResult = ensureAndPersistAgentId(configPath);
-  if (agentIdResult.generated) {
-    console.log(`  ✓ Agent id: ${agentIdResult.agentId}`);
-  }
-
-  // Scaffold the generic default memory domains (server mode only — domains
-  // live in the server's config; a client's memories are classified by the
-  // server). Non-clobber: an existing `domains` key is never touched.
-  // Classification activates automatically once an LLM is configured; until
-  // then domains sit inert (strict-skip path).
-  scaffoldDefaultDomains(configPath);
-
-  // Write the localhost auth-bypass marker (#110 §2, #271 — Phase 0B). The
-  // bypass is marker-gated from 0.18: self-hosted init writes the marker so
-  // existing installs keep the bypass after upgrade + re-init; a hosted tenant
-  // dir is fail-closed by default. Idempotent (overwrites an existing marker,
-  // refreshing the note). Never written in hosted mode (the boot assertion
-  // would refuse to start with the marker present).
-  const markerCreated = writeLocalhostBypassMarker(HICORTEX_HOME);
-  if (markerCreated) {
-    console.log("  ✓ Localhost auth-bypass marker written");
-  }
-
-  // Per-agent identity id (#179): server mode writes it ONLY when the operator
-  // passes --agent-name. Without the flag no agentName is written and the
-  // co-located CC shares the global identity (global by default). Explicit flag
-  // overwrites on re-init; `--agent-name ""` clears it back to global.
-  if (options.agentName !== undefined) {
-    const decision = decideAgentName(undefined, options.agentName);
-    if (decision.error) {
-      console.error(`  ✗ ${decision.error}`);
-      process.exit(1);
-    }
-    if (decision.clear) {
-      clearAgentNameConfig(configPath);
-      console.log("  ✓ Agent name cleared — global identity");
-    } else if (decision.write && decision.value) {
-      writeAgentNameConfig(configPath, decision.value);
-      console.log(`  ✓ Agent name set to '${decision.value}'`);
-    }
-  }
-
-  // Install the scheduling timer: the CONSOLIDATION timer (full nightly — its
-  // capture phase IS the capture mechanism; #596 retired the separate capture
-  // watchdog as obsolete since the distill queue #529). A leftover watchdog
-  // unit from a 0.17–0.26 install is removed so re-init never resurrects it;
-  // customize the consolidation slots via consolidationHours in config.json.
-  removeCaptureWatchdogTimer();
-  installConsolidationTimer(resolveConsolidationHours("server") ?? DEFAULT_CONSOLIDATION_HOURS);
-
-  // Install daemon if needed
-  if (!d.localServer && !d.remoteServer) {
-    installDaemon();
-    // Give daemon a moment to start
-    console.log("  ⏳ Waiting for server to start...");
-    await new Promise((r) => setTimeout(r, 5000));
-
-    // Verify
-    try {
-      const resp = await fetch(`${serverUrl}/health`, { signal: AbortSignal.timeout(3000) });
-      if (resp.ok) {
-        console.log("  ✓ Server is running");
-      } else {
-        console.log("  ⚠ Server started but health check returned non-200. Check logs at ~/.hicortex/server.log");
-      }
-    } catch {
-      console.log("  ⚠ Server may still be starting. Check: curl http://127.0.0.1:8787/health");
-    }
-  }
-
-  // Register MCP
-  if (!d.ccMcpRegistered) {
-    registerCcMcp(serverUrl);
-  }
-
-  // Ensure tool permissions are set (also needed for users upgrading from older versions)
-  allowHicortexTools();
-
-  // Remove legacy pre-0.10 CC commands (/learn, /hicortex-activate) if present
-  cleanupLegacyCcCommands();
-
-  // Setup Hermes if detected
-  if (d.hermesFound) {
-    // localhost bypass makes the token optional for co-located installs;
-    // pass it for remote setups so setupHermes can include it in its instructions.
-    const isLocal = serverUrl.includes("127.0.0.1") || serverUrl.includes("localhost");
-    setupHermes(serverUrl, isLocal ? "" : authToken);
-  }
-
-  // Setup the Pi extension if detected (self-resolving — no config write)
-  if (d.piFound) {
-    setupPi();
-  }
-
-  // Setup the opencode plugin if detected (self-resolving — no config write)
-  if (d.opencodeFound) {
-    setupOpencode();
-  }
-
-  // Offer the Claude Desktop MCP entry (opt-in — Desktop's config file
-  // belongs to another app, so it gets its own prompt after the batch
-  // actions above). No-ops when Desktop is not installed.
-  await setupClaudeDesktop(serverUrl, authToken);
-
-  // Install CC SessionStart hook for query-time lesson injection.
-  // Lessons are now fetched live at session start — no static CLAUDE.md block needed.
-  installSessionStartHook();
-  // #192: per-prompt pushed recall index + session dedup reset.
-  installRecallHooks();
-
-  // Strip the old static lessons block from CLAUDE.md (0.9.0 migration).
-  // Lessons are now delivered via the SessionStart hook instead.
-  const claudeMdPath = join(homedir(), ".claude", "CLAUDE.md");
-  if (removeLessonsBlock(claudeMdPath)) {
-    console.log(`  ✓ Removed old static lessons block from ${claudeMdPath} — lessons now injected at session start`);
-  }
-
-  console.log("\n✓ Hicortex setup complete!\n");
-  // Telemetry disclosure at install time (informed consent, best practice):
-  // opt-out telemetry is only acceptable if the user is TOLD about it.
-  console.log("Anonymous usage telemetry (aggregate counts only, no content) is on by default —");
-  console.log("see exactly what is sent with `hicortex telemetry`; to opt out, add");
-  console.log('"telemetry": false to ~/.hicortex/config.json or set HICORTEX_TELEMETRY=off.\n');
-  // Install ping (0.15.2) — sent AFTER the disclosure above, opt-out aware, so
-  // the install → first-nightly → retained funnel is measurable. Never blocks:
-  // failures are swallowed inside sendLifecycleEvent.
-  await sendLifecycleEvent("install", HICORTEX_HOME, readHomeConfig(HICORTEX_HOME), pkgVersion());
-  // #436: the first-run lookback cap is invisible until it bites — tell the
-  // long-history user where the rest went and how to get it, once, at install.
-  console.log(`History import: the first nightly captures the last ${DEFAULT_FIRST_RUN_LOOKBACK_DAYS} days of your agents' sessions by default — run \`hicortex nightly --recapture-window <days>\` once to import more.`);
+  for (const note of outcome.notes) console.log(note);
   console.log("Next steps:");
   // Counter-based so the list stays contiguous (1,2,3,4) whether or not Hermes
-  // was detected — a conditional middle step used to leave a "1, 3, 4" gap.
+  // was set up — a conditional middle step used to leave a "1, 3, 4" gap.
   let step = 1;
-  console.log(`  ${step++}. Restart Claude Code to pick up the new MCP server and SessionStart hook`);
-  if (d.hermesFound) {
+  if (cc) {
+    console.log(`  ${step++}. Restart Claude Code to pick up the new MCP server and SessionStart hook`);
+  }
+  if (harnesses.includes("hermes")) {
     console.log(`  ${step++}. Activate the Hermes plugin: run \`hermes memory setup\`, select 'hicortex', then restart the gateway(s)`);
   }
   console.log(`  ${step++}. Ask your agent: 'What Hicortex tools do you have?'`);
   console.log(`  ${step++}. Check server: curl ${serverUrl}/health`);
+  return outcome.failed.length > 0 ? 1 : 0;
 }
 
-// ---------------------------------------------------------------------------
-// Client Mode Init
-// ---------------------------------------------------------------------------
+/**
+ * Today's default harness set: every detected harness + Claude Code. OpenClaw
+ * is never in it — init installs nothing for OpenClaw (the plugin is
+ * `openclaw plugins install`), so by default nothing is claimed for it.
+ */
+export function defaultHarnesses(detected: Record<HarnessId, boolean>): HarnessId[] {
+  return HARNESS_IDS.filter((id) => id === "claude-code" || (id !== "openclaw" && detected[id]));
+}
 
-async function runClientInit(serverUrl: string, agentName?: string): Promise<void> {
-  console.log("Hicortex — Client Mode Setup\n");
-  serverUrl = serverUrl.replace(/\/+$/, "");
+/** Which harnesses detect() found, by harness id. */
+function harnessDetected(d: DetectionResult): Record<HarnessId, boolean> {
+  return {
+    "claude-code": d.ccFound,
+    hermes: d.hermesFound,
+    pi: d.piFound,
+    opencode: d.opencodeFound,
+    openclaw: d.ocFound,
+  };
+}
 
-  // Step 1: Verify server is reachable
-  console.log(`Checking server at ${serverUrl}...`);
+/**
+ * The facts executeInstall needs, straight from a detection — no model
+ * detection (the install does not ask the model question; it applies a
+ * decision already made). `null` = the client flow, which never runs detect()
+ * (nothing is detected, nothing is installed locally). The interview flow
+ * builds richer facts through collectFacts.
+ */
+function installFacts(d: DetectionResult | null): InstallFacts {
+  return {
+    os: platform(),
+    arch: arch(),
+    nodeVersion: process.version,
+    hicortexHome: HICORTEX_HOME,
+    configExists: existsSync(join(HICORTEX_HOME, "config.json")),
+    configMalformed: false,
+    localServerUrl: d?.localServerUrl,
+    memoryCount: d?.memoryCount,
+    remoteServerUrl: d?.remoteServerUrl,
+    existingDb: d?.existingDb ?? false,
+    dbPath: d?.dbPath,
+    ccMcpRegistered: d?.ccMcpRegistered ?? false,
+    harnessDetected: d ? harnessDetected(d) : { "claude-code": false, hermes: false, pi: false, opencode: false, openclaw: false },
+    desktopFound: d?.desktopFound ?? false,
+    desktopDir: d?.desktopDir,
+    configuredModel: null,
+    model: { ollamaModels: [], claudeBinary: null, keyCandidates: [] },
+  };
+}
+
+/**
+ * The facts the interview flow reads: detection + the model sources + the
+ * configured model (by name). Read-only throughout — `init plan` is built on
+ * this and must write nothing. A malformed config.json is a FACT here (the
+ * plan says so and names --repair-config), not a throw.
+ */
+async function collectFacts(d: DetectionResult): Promise<InstallFacts> {
+  const facts = installFacts(d);
+  facts.model = detectModelCandidates();
   try {
-    const resp = await fetch(`${serverUrl}/health`, { signal: AbortSignal.timeout(5000) });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const info = await resp.json() as Record<string, unknown>;
-    console.log(`  ✓ Server: v${info.version}, ${info.memories} memories, LLM: ${info.llm}`);
-  } catch (err) {
-    console.error(`  ✗ Cannot reach server at ${serverUrl}`);
-    console.error(`    ${err instanceof Error ? err.message : String(err)}`);
-    console.error(`\n  Make sure the Hicortex server is running and accessible.`);
-    process.exit(1);
-  }
-
-  // Step 2: Auth — probe with no token; if 401, ask the user.
-  // The server's token is shown by `hicortex status` on the server box,
-  // or readable from ~/.hicortex/config.json on that machine.
-  let authToken = "";
-
-  try {
-    const probe = await fetch(`${serverUrl}/ingest`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content: "" }),
-      signal: AbortSignal.timeout(5000),
-    });
-    if (probe.status === 401) {
-      // Server requires a token — ask the user where to get it
-      console.log("\n  Server requires an auth token.");
-      console.log("  Find it on the server: run `hicortex status`, or read ~/.hicortex/config.json");
-      const tokenAnswer = await ask("  Enter token: ");
-      authToken = tokenAnswer.trim();
-      if (!authToken) {
-        console.error("  ✗ Auth token required but not provided.");
-        process.exit(1);
-      }
-      // Verify
-      const verify = await fetch(`${serverUrl}/ingest`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({ content: "" }),
-        signal: AbortSignal.timeout(5000),
-      });
-      if (verify.status === 401) {
-        console.error("  ✗ Auth token rejected by server.");
-        process.exit(1);
-      }
-      console.log("  ✓ Auth token verified");
-    } else {
-      console.log("  ✓ Server connected (no auth required from localhost)");
-    }
+    const { config } = loadConfigStrict(join(HICORTEX_HOME, "config.json"));
+    facts.configuredModel = describeModel(config);
   } catch {
-    // Probe failed but health passed — continue without token
+    facts.configMalformed = true;
   }
+  return facts;
+}
 
-  // Client mode needs no LLM — capture is denoise-only; the server distills.
+/**
+ * The installer's read-only facts, for a command that is NOT an install:
+ * `hicortex doctor` reads them so it and the installer agree on what
+ * "detected" means (the same detect(), the same harness-detection rules).
+ * Writes nothing — see collectFacts.
+ */
+export async function collectInstallFacts(): Promise<InstallFacts> {
+  return collectFacts(await detect());
+}
 
-  // Step 3: Save client config
-  mkdirSync(HICORTEX_HOME, { recursive: true });
+/** The telemetry disclosure at install time (informed consent) — identical in both flows. */
+function printTelemetryDisclosure(): void {
+  // Opt-out telemetry is only acceptable if the user is TOLD about it.
+  console.log("Anonymous usage telemetry (aggregate counts only, no content) is on by default —");
+  console.log("see exactly what is sent with `hicortex telemetry`; to opt out, add");
+  console.log('"telemetry": false to ~/.hicortex/config.json or set HICORTEX_TELEMETRY=off.\n');
+}
+
+/** The #436 lookback note, told once at install — today's wording per mode. */
+function historyImportNote(mode: "server" | "client"): string {
+  const where = mode === "client" ? "sessions on this machine by default" : "sessions by default";
+  return (
+    `History import: the first nightly captures the last ${DEFAULT_FIRST_RUN_LOOKBACK_DAYS} days of your agents' ${where} — ` +
+    "run `hicortex nightly --recapture-window <days>` once to import more."
+  );
+}
+
+interface ExecuteOptions {
+  /**
+   * Terminal flow: print the auth token VALUE (the user's own terminal) and
+   * offer it in the Hermes hint. `init apply`: never — an agent's transcript
+   * is captured into memory nightly, so the token is named, not shown.
+   */
+  revealToken: boolean;
+  /** The token came from --token-file / --token-stdin: the user already holds it, so even the terminal does not echo it. */
+  tokenFromFile?: boolean;
+  /** `--agent-name` (both flows). */
+  agentName?: string;
+  /**
+   * Terminal flow: ask Claude Desktop here, after the batch actions (today's
+   * position) and hand the answer to the shared step. Omitted → the resolved
+   * `claudeDesktop` answer decides.
+   */
+  askClaudeDesktop?: (serverUrl: string, authToken: string) => Promise<boolean>;
+}
+
+/**
+ * THE install steps, run by both flows (#670): everything that writes, in
+ * today's order, printing today's lines. The terminal flow (runInit) calls
+ * it with the answers its prompts produced and `revealToken: true`; `init
+ * apply` calls it with the validated answers file and `revealToken: false`.
+ * Because there is one function, the two installs cannot drift: the same
+ * config writers, the same supervisor units, the same harness steps, gated
+ * by the same chosen-harness set.
+ *
+ * Returns what happened — files written, failures, how each harness was
+ * connected — for the summary (terminal: today's lines; apply: the RESULT
+ * block). The auth token value is NOT part of the outcome by design.
+ */
+async function executeInstall(resolved: ResolvedInstall, facts: InstallFacts, opts: ExecuteOptions): Promise<InstallOutcome> {
   const configPath = join(HICORTEX_HOME, "config.json");
+  const written: string[] = [];
+  const failed: string[] = [];
+  const connections: HarnessConnection[] = [];
+  const notes: string[] = [];
+  const chosen = new Set(resolved.harnesses);
+  const cc = chosen.has("claude-code");
+  const note = (id: HarnessId, lines: string[]): void => {
+    connections.push({ id, lines });
+  };
 
-  // Per-agent identity id (#179): explicit opt-in only. resolve the flag via
-  // decideAgentName (it owns the process.exit on an invalid --agent-name). A
-  // no-flag run yields a {write:false} decision → writeClientConfig leaves any
-  // existing agentName untouched (preserving what the loaded config carries).
-  const nameDecision = decideAgentName(undefined, agentName);
-  if (nameDecision.error) {
-    console.error(`  ✗ ${nameDecision.error}`);
-    process.exit(1);
-  }
-  if (nameDecision.clear) {
-    console.log("  ✓ Agent name cleared — global identity");
-  } else if (nameDecision.write && nameDecision.value && agentName && nameDecision.value !== agentName) {
-    console.log(`  ℹ Agent name sanitized to '${nameDecision.value}'`);
-  }
+  // The outcome so far — what the early-exit paths (an invalid --agent-name)
+  // hand back: everything before them ran and is reported; nothing after.
+  const soFar = (extra: Partial<InstallOutcome>): InstallOutcome => ({
+    mode: resolved.mode,
+    serverUrl: resolved.serverUrl ?? `http://127.0.0.1:${DEFAULT_SERVER_PORT}`,
+    serverReused: false,
+    configPath,
+    authTokenStored: null,
+    model: null,
+    harnesses: connections.sort(byHarnessOrder),
+    claudeDesktop: "not reached",
+    written: dedupe(written),
+    failed,
+    aborted: false,
+    notes,
+    ...extra,
+  });
 
-  // writeClientConfig: strict-load → apply overrides → save. Throws on a
-  // malformed existing config (0.16.x BLOCKER — never wipe the client's
-  // authToken/licenseKey). ENOENT → fresh client config.
-  // The PRE-overwrite serverUrl is captured first: it is what init last
-  // wrote into the Hermes plugin's config, so the plugin step can tell an
-  // init-owned URL (update it — re-point must reach Hermes like it reaches
-  // CC's MCP entry) from a user-set one (keep + warn).
-  const previousServerUrl = readPreviousServerUrl(configPath);
-  const { config } = writeClientConfig(configPath, { serverUrl, authToken }, nameDecision);
+  // --agent-name is not a question; both flows apply it the same way. An
+  // invalid name stops the run: the error is printed and the exit code is 1.
+  const applyAgentName = (): boolean => {
+    if (opts.agentName === undefined) return true;
+    const decision = decideAgentName(undefined, opts.agentName);
+    if (decision.error) {
+      console.error(`  ✗ ${decision.error}`);
+      failed.push(decision.error);
+      return false;
+    }
+    if (decision.clear) {
+      clearAgentNameConfig(configPath);
+      written.push(configPath);
+      console.log("  ✓ Agent name cleared — global identity");
+    } else if (decision.write && decision.value) {
+      writeAgentNameConfig(configPath, decision.value);
+      written.push(configPath);
+      console.log(`  ✓ Agent name set to '${decision.value}'`);
+    }
+    return true;
+  };
 
-  console.log(`  ✓ Client config saved to ${configPath}`);
-  if (typeof config.agentName === "string") {
-    console.log(`  ✓ Agent name: ${config.agentName}`);
-  }
-
-  // Step 4: Register CC MCP pointing to remote server
-  if (authToken) {
+  /** Claude Code's own steps, split as today: the MCP entry + permissions + legacy cleanup run before the other harnesses, the hooks after. */
+  const ccLines: string[] = [];
+  /** Server flow: the local server needs no credentials from a co-located client — the plain `claude mcp add` registration. */
+  const registerCcLocal = (serverUrl: string): void => {
+    const registration = registerCcMcp(serverUrl);
+    if (registration) {
+      written.push(registration.file);
+      // What `claude mcp list` saw, not what init intended — the agent relays this.
+      ccLines.push(ccMcpResultLine(registration));
+    } else {
+      ccLines.push("MCP NOT registered — ~/.claude.json is not valid JSON (fix it and re-run)");
+    }
+  };
+  /** Client flow: with a token the entry carries the bearer header (written directly); without one, the plain registration. */
+  const registerCcRemote = (serverUrl: string, authToken: string): void => {
+    if (!authToken) {
+      registerCcLocal(serverUrl);
+      return;
+    }
     // Write directly with auth header
     const claudeJsonPath = join(homedir(), ".claude.json");
     let claudeConfig: Record<string, unknown> = {};
@@ -2243,82 +2473,712 @@ async function runClientInit(serverUrl: string, agentName?: string): Promise<voi
       };
       writeFileSync(claudeJsonPath, JSON.stringify(claudeConfig, null, 2));
       console.log(`  ✓ Registered MCP server with auth`);
+      written.push(claudeJsonPath);
+      ccLines.push(`MCP entry with the auth header written to ${claudeJsonPath}`);
+    } else {
+      ccLines.push("MCP NOT registered — ~/.claude.json is not valid JSON (fix it and re-run)");
     }
+  };
+  const ccPermsAndCleanup = (): void => {
+    const perms = allowHicortexTools();
+    if (perms.wrote && perms.file) written.push(perms.file);
+    ccLines.push(perms.skipped ? `tool permissions skipped — ${perms.skipped}` : perms.wrote ? `tool permissions added to ${perms.file}` : `tool permissions already present in ${perms.file}`);
+    // Remove legacy pre-0.10 CC commands (/learn, /hicortex-activate) if present
+    cleanupLegacyCcCommands();
+  };
+  const ccHooks = (): void => {
+    // Install CC SessionStart hook for query-time lesson injection (#264) and
+    // the #192 per-prompt pushed-recall hooks.
+    const hooks = [installSessionStartHook(), ...installRecallHooks()];
+    if (hooks.some((h) => h.status === "installed")) written.push(CC_SETTINGS);
+    ccLines.push(`hooks in ${CC_SETTINGS}: ${hooks.map((h) => `${h.event} ${h.subcommand} (${h.status})`).join(", ")}`);
+    // Strip the old static lessons block from CLAUDE.md (0.9.0 migration).
+    // Lessons are now delivered via the SessionStart hook instead.
+    const claudeMdPath = join(homedir(), ".claude", "CLAUDE.md");
+    if (removeLessonsBlock(claudeMdPath)) {
+      console.log(`  ✓ Removed old static lessons block from ${claudeMdPath} — lessons now injected at session start`);
+    }
+  };
+
+  /**
+   * The detected-harness setups in today's order. A harness the person chose
+   * but that was not detected is still set up — their decision. `headers`:
+   * the client flow prints a "X detected — installing..." line before each
+   * (today's output); the server flow never did.
+   */
+  const otherHarnesses = (detected: Record<HarnessId, boolean>, serverUrl: string, authToken: string, hermesPreviousUrl: string | undefined, headers: boolean): void => {
+    if (chosen.has("hermes")) {
+      // localhost bypass makes the token optional for co-located installs;
+      // pass it for remote setups so setupHermes can include it in its instructions.
+      const isLocal = serverUrl.includes("127.0.0.1") || serverUrl.includes("localhost");
+      if (headers) console.log(detected.hermes ? "\nHermes detected — installing plugin..." : "\nHermes — installing plugin...");
+      const step = setupHermes(serverUrl, isLocal ? "" : authToken, hermesPreviousUrl, { revealToken: opts.revealToken && !opts.tokenFromFile });
+      written.push(...step.written);
+      note("hermes", [step.note]);
+    }
+    if (chosen.has("pi")) {
+      if (headers) console.log(detected.pi ? "\nPi detected — installing extension..." : "\nPi — installing extension...");
+      const step = setupPi();
+      written.push(...step.written);
+      note("pi", [step.note]);
+    }
+    if (chosen.has("opencode")) {
+      if (headers) console.log(detected.opencode ? "\nopencode detected — installing plugin..." : "\nopencode — installing plugin...");
+      const step = setupOpencode();
+      written.push(...step.written);
+      note("opencode", [step.note]);
+    }
+    if (chosen.has("openclaw")) {
+      // init installs no OpenClaw plugin — that is openclaw's own command (an
+      // external action with its own approval). Recorded as chosen so `doctor`
+      // expects it; said plainly so nobody believes it was done.
+      console.log(`  ℹ openclaw — nothing to install here; run \`${OPENCLAW_INSTALL_COMMAND}\` and restart the gateway (it needs a running server).`);
+      note("openclaw", [`not installed by init — run \`${OPENCLAW_INSTALL_COMMAND}\`, then \`openclaw gateway restart\` (the plugin needs a running server)`]);
+    }
+  };
+
+  // The Claude Desktop opt-in: the terminal asks here (after the batch
+  // actions — today's position); apply uses the answers file.
+  let claudeDesktopNote = "not requested";
+  const claudeDesktopStep = async (serverUrl: string, authToken: string): Promise<void> => {
+    const wanted = opts.askClaudeDesktop ? await opts.askClaudeDesktop(serverUrl, authToken) : resolved.claudeDesktop;
+    if (!wanted) return;
+    const step = writeClaudeDesktopEntry(serverUrl, authToken);
+    written.push(...step.written);
+    claudeDesktopNote = step.note;
+  };
+
+  if (resolved.mode === "server") {
+    const serverUrl = resolved.serverUrl ?? `http://127.0.0.1:${DEFAULT_SERVER_PORT}`;
+
+    // Persist LLM config for the daemon: the decision (the menu's, or the
+    // answers file's) written through the one model write site.
+    applyModelDecisionToConfig(configPath, resolved.model);
+    for (const line of modelOutcomeLines(resolved.model)) console.log(line);
+    if (resolved.model.kind === "apply" || (resolved.model.kind === "skip" && resolved.model.reason === "skip")) written.push(configPath);
+
+    // Generate and persist auth token (upgrade-safe: never overwrites existing token).
+    const { token: authToken, generated: tokenGenerated } = persistAuthToken(configPath);
+    if (tokenGenerated) {
+      written.push(configPath);
+      if (opts.revealToken) {
+        console.log(`\n  Auth token for clients: ${authToken}`);
+        console.log(`  (stored in ~/.hicortex/config.json — also shown by \`hicortex status\`)\n`);
+      } else {
+        console.log(`  ✓ Auth token generated — stored in ${configPath} (shown by \`hicortex status\`)`);
+      }
+    } else {
+      console.log(`  ✓ Auth token already configured`);
+    }
+
+    // Stable per-install agent id (attribution on captured memories; survives
+    // renames). Generated once, never rotated — same non-clobber philosophy as
+    // the auth token. Goes through ensureAndPersistAgentId (hardened wrapper:
+    // throws on a malformed existing config instead of swallowing + wiping, and
+    // saves ONLY when a new id was generated). persistAuthToken above already
+    // ensured config.json exists by this point. The client path shares the SAME
+    // loadConfigStrict discipline via writeClientConfig — it throws on a malformed
+    // existing config too (ENOENT builds a fresh client config), so no path in
+    // init silently wipes config.json anymore.
+    const agentIdResult = ensureAndPersistAgentId(configPath);
+    if (agentIdResult.generated) {
+      written.push(configPath);
+      console.log(`  ✓ Agent id: ${agentIdResult.agentId}`);
+    }
+
+    // Scaffold the generic default memory domains (server mode only — domains
+    // live in the server's config; a client's memories are classified by the
+    // server). Non-clobber: an existing `domains` key is never touched.
+    // Classification activates automatically once an LLM is configured; until
+    // then domains sit inert (strict-skip path).
+    if (scaffoldDefaultDomains(configPath).scaffolded) written.push(configPath);
+
+    // Write the localhost auth-bypass marker (#110 §2, #271 — Phase 0B). The
+    // bypass is marker-gated from 0.18: self-hosted init writes the marker so
+    // existing installs keep the bypass after upgrade + re-init; a hosted tenant
+    // dir is fail-closed by default. Idempotent (overwrites an existing marker,
+    // refreshing the note). Never written in hosted mode (the boot assertion
+    // would refuse to start with the marker present).
+    const markerCreated = writeLocalhostBypassMarker(HICORTEX_HOME);
+    if (markerCreated) {
+      written.push(localhostBypassMarkerPath(HICORTEX_HOME));
+      console.log("  ✓ Localhost auth-bypass marker written");
+    }
+
+    // Per-agent identity id (#179): server mode writes it ONLY when the operator
+    // passes --agent-name. Without the flag no agentName is written and the
+    // co-located CC shares the global identity (global by default). Explicit flag
+    // overwrites on re-init; `--agent-name ""` clears it back to global.
+    if (!applyAgentName()) return soFar({ aborted: true, authTokenStored: configPath });
+
+    // The harnesses this install connects — what `doctor` later checks.
+    persistClients(configPath, resolved.harnesses);
+    written.push(configPath);
+
+    // Install the scheduling timer: the CONSOLIDATION timer (full nightly — its
+    // capture phase IS the capture mechanism; #596 retired the separate capture
+    // watchdog as obsolete since the distill queue #529). A leftover watchdog
+    // unit from a 0.17–0.26 install is removed so re-init never resurrects it;
+    // customize the consolidation slots via consolidationHours in config.json.
+    removeCaptureWatchdogTimer();
+    const timer = installConsolidationTimer(resolveConsolidationHours("server") ?? DEFAULT_CONSOLIDATION_HOURS);
+    written.push(...timer.files);
+    if (!timer.ok) {
+      failed.push(`the nightly timer did not install — enable it manually with: ${timer.manualCommand}`);
+    }
+
+    // Install daemon if needed (a detected running local server — or a
+    // reachable HICORTEX_SERVER_URL — is reused, as it always was).
+    if (!facts.localServerUrl && !facts.remoteServerUrl) {
+      const daemon = installDaemon();
+      written.push(...daemon.files);
+      if (!daemon.ok) {
+        failed.push(`the server daemon did not install — start it manually with: ${daemon.manualCommand}`);
+      }
+      printBindDisclosure("  ");
+      // Give daemon a moment to start
+      console.log("  ⏳ Waiting for server to start...");
+      await new Promise((r) => setTimeout(r, 5000));
+
+      // Verify
+      try {
+        const resp = await fetch(`${serverUrl}/health`, { signal: AbortSignal.timeout(3000) });
+        if (resp.ok) {
+          console.log("  ✓ Server is running");
+        } else {
+          console.log("  ⚠ Server started but health check returned non-200. Check logs at ~/.hicortex/server.log");
+        }
+      } catch {
+        console.log("  ⚠ Server may still be starting. Check: curl http://127.0.0.1:8787/health");
+      }
+    }
+
+    // Register MCP + tool permissions + legacy cleanup (Claude Code, when chosen)
+    if (cc) {
+      if (!facts.ccMcpRegistered) registerCcLocal(serverUrl);
+      else ccLines.push(`MCP already registered`);
+      ccPermsAndCleanup();
+    }
+
+    // Setup the other chosen harnesses, in today's order.
+    otherHarnesses(facts.harnessDetected, serverUrl, authToken, undefined, false);
+
+    // Offer the Claude Desktop MCP entry (opt-in — Desktop's config file
+    // belongs to another app, so it gets its own prompt after the batch
+    // actions above). No-ops when Desktop is not installed.
+    await claudeDesktopStep(serverUrl, authToken);
+
+    if (cc) ccHooks();
+    if (cc) note("claude-code", ccLines);
   } else {
-    registerCcMcp(serverUrl);
+    // ---- Client mode: no local DB, no LLM, no daemon, no timer. ----------
+    const serverUrl = resolved.serverUrl!;
+    const authToken = resolved.token ?? "";
+    const detected: Record<HarnessId, boolean> = {
+      "claude-code": cc,
+      hermes: existsSync(HERMES_HOME),
+      pi: existsSync(PI_AGENT_DIR),
+      opencode: existsSync(OPENCODE_CONFIG_DIR) || existsSync(OPENCODE_DATA_DIR),
+      openclaw: existsSync(OC_CONFIG),
+    };
+
+    // Save client config.
+    mkdirSync(HICORTEX_HOME, { recursive: true });
+
+    // Per-agent identity id (#179): explicit opt-in only, resolved via
+    // decideAgentName. A no-flag run yields a {write:false} decision →
+    // writeClientConfig leaves any existing agentName untouched (preserving
+    // what the loaded config carries). The client flow's own lines: "cleared",
+    // or "sanitized to" — the server flow's "set to" was never printed here.
+    const nameDecision = decideAgentName(undefined, opts.agentName);
+    if (nameDecision.error) {
+      console.error(`  ✗ ${nameDecision.error}`);
+      failed.push(nameDecision.error);
+      return soFar({ aborted: true });
+    }
+    if (nameDecision.clear) {
+      console.log("  ✓ Agent name cleared — global identity");
+    } else if (nameDecision.write && nameDecision.value && opts.agentName && nameDecision.value !== opts.agentName) {
+      console.log(`  ℹ Agent name sanitized to '${nameDecision.value}'`);
+    }
+
+    // writeClientConfig: strict-load → apply overrides → save. Throws on a
+    // malformed existing config (0.16.x BLOCKER — never wipe the client's
+    // authToken/licenseKey). ENOENT → fresh client config.
+    // The PRE-overwrite serverUrl is captured first: it is what init last
+    // wrote into the Hermes plugin's config, so the plugin step can tell an
+    // init-owned URL (update it — re-point must reach Hermes like it reaches
+    // CC's MCP entry) from a user-set one (keep + warn).
+    const previousServerUrl = readPreviousServerUrl(configPath);
+    const { config } = writeClientConfig(configPath, { serverUrl, authToken, clients: resolved.harnesses }, nameDecision);
+    written.push(configPath);
+
+    console.log(`  ✓ Client config saved to ${configPath}`);
+    if (typeof config.agentName === "string") {
+      console.log(`  ✓ Agent name: ${config.agentName}`);
+    }
+
+    // Register CC MCP pointing to remote server (Claude Code, when chosen)
+    if (cc) {
+      registerCcRemote(serverUrl, authToken);
+      ccPermsAndCleanup();
+    }
+
+    // CC hooks + the static CLAUDE.md cleanup (Claude Code, when chosen)
+    if (cc) ccHooks();
+
+    // Scheduling cleanup — clients have no local DB → no consolidation timer.
+    // Remove the RETIRED capture watchdog (#596 — obsolete since the distill
+    // queue #529) and any legacy full-nightly timer a pre-0.17 install left
+    // behind, so re-init never resurrects either. Client capture runs whenever
+    // `hicortex nightly` fires on the machine (the nightly's capture phase;
+    // no separate capture timer exists — see the #596 note for the
+    // stock-npx-client scheduling story).
+    removeCaptureWatchdogTimer();
+    removeConsolidationTimer();
+
+    // The other chosen harnesses. A token that came from --token-file /
+    // --token-stdin was kept off the screen on purpose — the hint names the
+    // source instead of echoing it (#670); the interactive prompt's token is
+    // still printed for the one paste Hermes requires.
+    otherHarnesses(detected, serverUrl, authToken, previousServerUrl, true);
+
+    // Claude Desktop (opt-in; no-ops when Desktop is not installed). The
+    // client config was written above, so the entry's package spec already
+    // honours updateChannel.
+    await claudeDesktopStep(serverUrl, authToken);
+
+    if (cc) note("claude-code", ccLines);
+
+    console.log("\n✓ Hicortex client setup complete!\n");
   }
-  allowHicortexTools();
 
-  // Step 5: Remove legacy pre-0.10 CC commands if present
-  cleanupLegacyCcCommands();
-
-  // Step 6: Install SessionStart hook for query-time lessons + the #192
-  // per-prompt pushed-recall hooks.
-  installSessionStartHook();
-  installRecallHooks();
-
-  // Strip the old static CLAUDE.md lessons block if present (0.9.0 migration).
-  const claudeMdPath = join(homedir(), ".claude", "CLAUDE.md");
-  if (removeLessonsBlock(claudeMdPath)) {
-    console.log(`  ✓ Removed old static lessons block from CLAUDE.md — lessons now injected at session start`);
+  // The summary + the install ping are the same in both flows.
+  const authTokenStored = resolved.mode === "server" || resolved.token ? configPath : null;
+  if (resolved.mode === "server") {
+    if (failed.length > 0) {
+      console.log("\n✗ Hicortex setup INCOMPLETE:");
+      for (const failure of failed) console.log(`  - ${failure}`);
+      console.log();
+    } else {
+      console.log("\n✓ Hicortex setup complete!\n");
+    }
   }
-
-  // Step 7: Scheduling cleanup — clients have no local DB → no consolidation
-  // timer. Remove the RETIRED capture watchdog (#596 — obsolete since the
-  // distill queue #529) and any legacy full-nightly timer a pre-0.17 install
-  // left behind, so re-init never resurrects either. Client capture runs
-  // whenever `hicortex nightly` fires on the machine (the nightly's capture
-  // phase; no separate capture timer exists — see the #596 note for the
-  // stock-npx-client scheduling story).
-  removeCaptureWatchdogTimer();
-  removeConsolidationTimer();
-
-  // Step 8: Setup Hermes if detected
-  if (existsSync(HERMES_HOME)) {
-    console.log("\nHermes detected — installing plugin...");
-    setupHermes(serverUrl, authToken, previousServerUrl);
-  }
-
-  // Step 8b: Setup the Pi extension if detected (self-resolving — no config write)
-  if (existsSync(PI_AGENT_DIR)) {
-    console.log("\nPi detected — installing extension...");
-    setupPi();
-  }
-
-  // Step 8c: Setup the opencode plugin if detected (self-resolving — no config write)
-  if (existsSync(OPENCODE_CONFIG_DIR) || existsSync(OPENCODE_DATA_DIR)) {
-    console.log("\nopencode detected — installing plugin...");
-    setupOpencode();
-  }
-
-  // Step 8d: Offer the Claude Desktop MCP entry (opt-in; no-ops when Desktop
-  // is not installed). The client config was written in Step 3, so the
-  // entry's package spec already honours updateChannel.
-  await setupClaudeDesktop(serverUrl, authToken);
-
-  console.log("\n✓ Hicortex client setup complete!\n");
-  // Telemetry disclosure at install time (informed consent, best practice):
-  // opt-out telemetry is only acceptable if the user is TOLD about it.
-  console.log("Anonymous usage telemetry (aggregate counts only, no content) is on by default —");
-  console.log("see exactly what is sent with `hicortex telemetry`; to opt out, add");
-  console.log('"telemetry": false to ~/.hicortex/config.json or set HICORTEX_TELEMETRY=off.\n');
+  printTelemetryDisclosure();
   // Install ping (0.15.2) — sent AFTER the disclosure above, opt-out aware, so
   // the install → first-nightly → retained funnel is measurable. Never blocks:
   // failures are swallowed inside sendLifecycleEvent.
   await sendLifecycleEvent("install", HICORTEX_HOME, readHomeConfig(HICORTEX_HOME), pkgVersion());
   // #436: the first-run lookback cap is invisible until it bites — tell the
   // long-history user where the rest went and how to get it, once, at install.
-  console.log(`History import: the first nightly captures the last ${DEFAULT_FIRST_RUN_LOOKBACK_DAYS} days of your agents' sessions on this machine by default — run \`hicortex nightly --recapture-window <days>\` once to import more.`);
+  notes.push(historyImportNote(resolved.mode));
+
+  // What the config says NOW — the model as written (never as intended).
+  let model: ConfiguredModel | null = null;
+  try {
+    model = describeModel(loadConfigStrict(configPath).config);
+  } catch { /* a malformed config would have thrown earlier in a writer */ }
+
+  return soFar({
+    serverReused: resolved.mode === "server" && !!(facts.localServerUrl || facts.remoteServerUrl),
+    authTokenStored,
+    model,
+    claudeDesktop: claudeDesktopNote,
+  });
+}
+
+function byHarnessOrder(a: HarnessConnection, b: HarnessConnection): number {
+  return HARNESS_IDS.indexOf(a.id) - HARNESS_IDS.indexOf(b.id);
+}
+
+/** First-seen order, no duplicates — config.json is written by several steps. */
+function dedupe(paths: string[]): string[] {
+  return paths.filter((p, i) => paths.indexOf(p) === i);
+}
+
+// ---------------------------------------------------------------------------
+// The interview flow: `init plan` / `init apply` (#670)
+// ---------------------------------------------------------------------------
+
+/**
+ * `init plan` — read-only. Renders the facts and the questions an agent
+ * relays to the person. Writes nothing: not a file, not the Hicortex home,
+ * not a call to a supervisor. Exit 0 even when the config is malformed (that
+ * is a fact the plan reports).
+ */
+export async function runPlan(opts: { json?: boolean } = {}): Promise<number> {
+  const facts = await collectFacts(await detect());
+  console.log(opts.json ? JSON.stringify(planData(facts), null, 2) : renderPlan(facts));
+  return 0;
+}
+
+export interface ApplyOptions {
+  /** `--answers <file>`: a JSON path, or `-` for stdin. */
+  answers?: string;
+  json?: boolean;
+  /** The non-secret flags, already parsed by cli.ts. They override the file. */
+  flags: ApplyFlags;
+  agentName?: string;
+  repairConfig?: boolean;
+}
+
+/** The answers file (or stdin), parsed. A file that cannot be read or parsed is an answers problem: the OPEN contract, exit 2. */
+async function readAnswers(spec: string | undefined): Promise<{ ok: true; answers: unknown } | { ok: false; message: string }> {
+  if (spec === undefined) return { ok: true, answers: undefined };
+  let raw: string;
+  try {
+    if (spec === "-") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+      raw = Buffer.concat(chunks).toString("utf-8");
+    } else {
+      raw = readFileSync(spec, "utf-8");
+    }
+  } catch (err) {
+    return { ok: false, message: `the answers file ${spec} could not be read: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (raw.trim() === "") return { ok: true, answers: undefined };
+  try {
+    return { ok: true, answers: JSON.parse(raw) };
+  } catch (err) {
+    return { ok: false, message: `the answers file ${spec} is not valid JSON: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+/**
+ * `--json`: stdout carries exactly ONE JSON document for the agent to parse.
+ * The install steps print their progress lines through console.log as they
+ * run — for the duration of `fn` those go to stderr (a human still sees
+ * them; the parse never meets them). The JSON itself is written through
+ * process.stdout.write, so this never touches it. Shared with `doctor --json`.
+ */
+export async function withLogOnStderr<T>(fn: () => Promise<T>): Promise<T> {
+  const original = console.log;
+  console.log = (...args: unknown[]) => console.error(...args);
+  try {
+    return await fn();
+  } finally {
+    console.log = original;
+  }
+}
+
+/** One JSON document on stdout — independent of console.log (see withLogOnStderr). */
+export function writeJson(value: unknown): void {
+  process.stdout.write(JSON.stringify(value, null, 2) + "\n");
+}
+
+/** The client token from the resolved answers: the value, the file, or stdin. One source — validation saw to that. */
+async function resolveApplyToken(resolved: ResolvedInstall): Promise<{ token?: string } | { error: string }> {
+  if (resolved.token !== undefined) return { token: resolved.token };
+  // The path arrived through client.tokenFile in the merged answers — which
+  // the --token-file flag feeds too, so the message names both spellings.
+  if (resolved.tokenFile !== undefined) return readTokenFile(resolved.tokenFile, "--token-file / client.tokenFile");
+  if (resolved.tokenStdin) return readTokenStdin();
+  return {};
+}
+
+const RERUN_PLAN_HINT =
+  "Run `npx @gamaze/hicortex init plan` to see the questions and their options, answer the open ones, then run `init apply` again.";
+
+/**
+ * `init apply` — the interview flow's install. The answers come from the
+ * file and/or the non-secret flags; secrets only from the file (--token-file
+ * / --token-stdin for the client token). Validation runs before ANY write:
+ * an open or contradictory answer prints one `OPEN:` line per problem and
+ * exits 2 with nothing written. A complete set runs the SAME executeInstall
+ * the terminal flow runs, then prints a RESULT block the agent reads back.
+ * Exit 0 = installed; 1 = the install ran and something failed (or a usage
+ * error such as an invalid --agent-name); 2 = answers invalid.
+ */
+export async function runApply(options: ApplyOptions): Promise<number> {
+  // 1. The answers: the file (or stdin), then the flags over it.
+  const file = await readAnswers(options.answers);
+  const printProblems = (problems: Problem[]): void => {
+    if (options.json) {
+      writeJson({ problems });
+      return;
+    }
+    for (const p of problems) console.log(formatProblem(p));
+    console.log(RERUN_PLAN_HINT);
+  };
+  if (!file.ok) {
+    printProblems([{ id: "mode", message: `${file.message} — no answers could be loaded.` }]);
+    return 2;
+  }
+  const answers = mergeFlagsIntoAnswers(file.answers, options.flags);
+
+  // 2. --agent-name is a flag, not a question: a bad one is the usage error
+  //    the terminal flow makes it, refused before any write.
+  if (options.agentName !== undefined) {
+    const decision = decideAgentName(undefined, options.agentName);
+    if (decision.error) {
+      console.error(`  ✗ ${decision.error}`);
+      return 1;
+    }
+  }
+
+  // 3. The facts, then validation. Nothing below runs while a question is open.
+  const facts = await collectFacts(await detect());
+  const validation = validateAnswers(answers, facts);
+  if (!validation.ok) {
+    printProblems(validation.problems);
+    return 2;
+  }
+  const resolved = validation.resolved;
+  // Server mode: the harnesses are pointed at the server the detection found
+  // — a running local server or a reachable HICORTEX_SERVER_URL — exactly as
+  // the terminal flow resolves it; only with neither is a daemon installed.
+  if (resolved.mode === "server") {
+    resolved.serverUrl = facts.localServerUrl ?? facts.remoteServerUrl ?? `http://127.0.0.1:${DEFAULT_SERVER_PORT}`;
+  }
+
+  // 4. Install — the shared steps, then the readback. In --json mode the
+  //    steps' progress lines go to stderr so stdout is one JSON document.
+  const install = async (): Promise<number> => {
+    // --repair-config is an explicit write, so it comes after the answers
+    // proved complete: a refused run leaves even a malformed config untouched.
+    if (options.repairConfig) quarantineMalformedConfig(join(HICORTEX_HOME, "config.json"));
+
+    // Client mode: the server's reachability and its token are answers too
+    // (the token question is asked only when the server says 401). Nobody can
+    // be prompted here — an answer that only the server can elicit comes back
+    // as OPEN, and the agent goes back to the person.
+    const printOutcome = (outcome: InstallOutcome): void => {
+      // The JSON form leads with the derived status (`ok` | `incomplete`) so an
+      // agent reads one field; the text form is the RESULT block.
+      if (options.json) writeJson({ result: resultStatus(outcome), ...outcome });
+      else console.log(renderResult(outcome));
+    };
+    if (resolved.mode === "client") {
+      const supplied = await resolveApplyToken(resolved);
+      if ("error" in supplied) {
+        printProblems([{ id: "client.token", message: supplied.error }]);
+        return 2;
+      }
+      const auth = await resolveClientAuth(resolved.serverUrl as string, supplied.token, false);
+      if (!auth.ok) {
+        if (auth.reason === "unreachable") {
+          printOutcome({
+            mode: "client",
+            serverUrl: resolved.serverUrl as string,
+            serverReused: false,
+            configPath: join(HICORTEX_HOME, "config.json"),
+            authTokenStored: null,
+            model: null,
+            harnesses: [],
+            claudeDesktop: "not reached",
+            written: [],
+            failed: [`the server at ${resolved.serverUrl} cannot be reached — nothing was installed; is Hicortex running there?`],
+            aborted: true,
+            notes: [],
+          });
+          return 1;
+        }
+        printProblems([
+          {
+            id: "client.token",
+            message:
+              auth.reason === "token-rejected"
+                ? "the server rejected the token — it is shown by `hicortex status` on the server machine."
+                : "the server requires an auth token — find it with `hicortex status` on the server machine, then add `client.token` (or `client.tokenFile`, or pass --token-file / --token-stdin).",
+          },
+        ]);
+        return 2;
+      }
+      resolved.token = auth.authToken;
+    }
+
+    const outcome = await executeInstall(resolved, facts, { revealToken: false, agentName: options.agentName });
+    printOutcome(outcome);
+    return outcome.failed.length > 0 ? 1 : 0;
+  };
+  return options.json ? withLogOnStderr(install) : install();
+}
+
+// ---------------------------------------------------------------------------
+// Client Mode Init
+// ---------------------------------------------------------------------------
+
+/** Where the client token comes from, for the messages — the value itself is never in one. */
+const TOKEN_HELP = "the server's auth token (shown by `hicortex status` on the server box)";
+
+/** The token from a file, trimmed. `source` names the flag/field the path came through (--token-file, client.tokenFile). */
+function readTokenFile(path: string, source: string): { token?: string } | { error: string } {
+  let content: string;
+  try {
+    content = readFileSync(path, "utf-8");
+  } catch (err) {
+    return { error: `Cannot read the token file ${path}: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const token = content.trim();
+  return token ? { token } : { error: `${source} ${path} is empty — it must hold ${TOKEN_HELP}.` };
+}
+
+/** The token from all of stdin, trimmed. */
+async function readTokenStdin(): Promise<{ token?: string } | { error: string }> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+  const token = Buffer.concat(chunks).toString("utf-8").trim();
+  return token ? { token } : { error: `--token-stdin read no token — pass ${TOKEN_HELP} on stdin.` };
+}
+
+/**
+ * The client-mode token from the flags (#664/#670): `--token-file <path>` or
+ * `--token-stdin` (all of stdin, trimmed) — never a value on the command
+ * line, which cli.ts refuses. Resolves `{}` when neither flag was given (the
+ * caller probes + asks — `token` is ABSENT, not "", so an empty string can
+ * never stand in for a supplied token), or `{ error }` with the reason when
+ * the flags are unusable. The token value is never part of an error message.
+ */
+async function resolveClientToken(options: { tokenFile?: string; tokenStdin?: boolean }): Promise<{ token?: string } | { error: string }> {
+  if (options.tokenFile !== undefined && options.tokenStdin) {
+    return { error: "Pass the token with either --token-file or --token-stdin, not both." };
+  }
+  if (options.tokenFile !== undefined) return readTokenFile(options.tokenFile, "--token-file");
+  if (options.tokenStdin) return readTokenStdin();
+  return {};
+}
+
+/** POST /ingest with the bearer: 401 → rejected (printed); anything else → verified. */
+async function verifyClientToken(serverUrl: string, authToken: string): Promise<boolean> {
+  const verify = await fetch(`${serverUrl}/ingest`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${authToken}`,
+    },
+    body: JSON.stringify({ content: "" }),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (verify.status === 401) {
+    console.error("  ✗ Auth token rejected by server.");
+    return false;
+  }
+  console.log("  ✓ Auth token verified");
+  return true;
+}
+
+/** Why a client install could not get past the server: the lines are printed as they happen; this is the fact for the caller. */
+type ClientAuthResult = { ok: true; authToken: string } | { ok: false; reason: "unreachable" | "token-required" | "token-rejected" };
+
+/**
+ * The client install's server step, shared by both flows (#670): is the
+ * server reachable, and does it want a token? A `suppliedToken` (from
+ * --token-file / --token-stdin / the answers file) skips the probe and the
+ * prompt and goes straight to the verify fetch; undefined → the probe, and
+ * the token is asked for ONLY when the server answers 401. `prompt` is the
+ * terminal flow's; `init apply` passes false — nobody can answer a prompt
+ * there, so a token the server demands comes back as `token-required` and
+ * the caller turns it into an OPEN line for the agent to take to the person.
+ */
+async function resolveClientAuth(serverUrl: string, suppliedToken: string | undefined, prompt: boolean): Promise<ClientAuthResult> {
+  // Step 1: Verify server is reachable
+  console.log(`Checking server at ${serverUrl}...`);
+  try {
+    const resp = await fetch(`${serverUrl}/health`, { signal: AbortSignal.timeout(5000) });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const info = await resp.json() as Record<string, unknown>;
+    console.log(`  ✓ Server: v${info.version}, ${info.memories} memories, LLM: ${info.llm}`);
+  } catch (err) {
+    console.error(`  ✗ Cannot reach server at ${serverUrl}`);
+    console.error(`    ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`\n  Make sure the Hicortex server is running and accessible.`);
+    return { ok: false, reason: "unreachable" };
+  }
+
+  // Step 2: Auth. The server's token is shown by `hicortex status` on the
+  // server box, or readable from ~/.hicortex/config.json on that machine.
+  let authToken = "";
+
+  if (suppliedToken !== undefined) {
+    authToken = suppliedToken;
+    if (!(await verifyClientToken(serverUrl, authToken))) return { ok: false, reason: "token-rejected" };
+  } else {
+    try {
+      const probe = await fetch(`${serverUrl}/ingest`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "" }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (probe.status === 401) {
+        // Server requires a token — ask the user where to get it
+        console.log("\n  Server requires an auth token.");
+        console.log("  Find it on the server: run `hicortex status`, or read ~/.hicortex/config.json");
+        if (!prompt) return { ok: false, reason: "token-required" };
+        // No answer (stdin closed) is "" — the missing-token path right below.
+        authToken = answerText(await ask("  Enter token: "));
+        if (!authToken) {
+          console.error("  ✗ Auth token required but not provided.");
+          return { ok: false, reason: "token-required" };
+        }
+        if (!(await verifyClientToken(serverUrl, authToken))) return { ok: false, reason: "token-rejected" };
+      } else {
+        console.log("  ✓ Server connected (no auth required from localhost)");
+      }
+    } catch {
+      // Probe failed but health passed — continue without token
+    }
+  }
+
+  return { ok: true, authToken };
+}
+
+/**
+ * Run the client-mode install (the terminal flow's `init --server <url>`).
+ * Resolves with the process exit code like runInit. The server + token step
+ * is shared (resolveClientAuth, asking when the server says 401); the
+ * install itself is executeInstall with the chosen harnesses — the same
+ * steps `init apply` runs in client mode.
+ */
+async function runClientInit(serverUrl: string, agentName: string | undefined, suppliedToken: string | undefined, chosen: HarnessId[] | undefined, tokenFromFile: boolean): Promise<number> {
+  console.log("Hicortex — Client Mode Setup\n");
+  serverUrl = serverUrl.replace(/\/+$/, "");
+
+  const auth = await resolveClientAuth(serverUrl, suppliedToken, true);
+  if (!auth.ok) return 1;
+  const authToken = auth.authToken;
+
+  // Client mode needs no LLM — capture is denoise-only; the server distills.
+
+  // The harness set: today's default (Claude Code + every detected harness),
+  // or --clients. The client flow never runs detect() — the dirs say what is
+  // installed — so the default is read straight off them.
+  const harnesses = chosen ?? defaultHarnesses({
+    "claude-code": true,
+    hermes: existsSync(HERMES_HOME),
+    pi: existsSync(PI_AGENT_DIR),
+    opencode: existsSync(OPENCODE_CONFIG_DIR) || existsSync(OPENCODE_DATA_DIR),
+    openclaw: existsSync(OC_CONFIG),
+  });
+  const hermes = harnesses.includes("hermes");
+
+  const outcome = await executeInstall(
+    { mode: "client", serverUrl, token: authToken, model: { kind: "keep" }, harnesses, claudeDesktop: false },
+    installFacts(null),
+    {
+      revealToken: true,
+      tokenFromFile,
+      agentName,
+      askClaudeDesktop: (url, token) => setupClaudeDesktop(url, token),
+    },
+  );
+  // An aborted run printed its error and stopped (an invalid --agent-name):
+  // exit 1 with nothing after it, as before.
+  if (outcome.aborted) return 1;
+
+  for (const note of outcome.notes) console.log(note);
   console.log("How it works:");
   console.log("  • MCP tools (search, identity, ingest) talk to the remote server");
   console.log("  • Nightly pipeline denoises CC transcripts, POSTs to server for distillation");
   console.log("  • Lessons fetched live at each CC session start (SessionStart hook)");
   console.log("  • No local database — all memories stored on the server");
-  if (existsSync(HERMES_HOME)) {
+  if (hermes) {
     console.log("  • Hermes plugin installed — run `hermes memory setup` (select 'hicortex') + restart gateway(s) to activate");
   }
   console.log(`\nServer: ${serverUrl}`);
   console.log("Restart your agents to activate.");
+  return outcome.failed.length > 0 ? 1 : 0;
 }
 
 /**
@@ -2548,9 +3408,10 @@ export function formatSystemdTimerBody(
  * since the capture watchdog retired, #596). Always rewrites both files (the
  * 0.17 migration decision: re-init brings an install up to the resolved
  * standard; customization is via config keys, not hand-edited unit files).
- * Logs the resolved slots.
+ * Logs the resolved slots. A failed enable is reported (UnitInstallResult),
+ * not swallowed — the caller decides the exit code.
  */
-function writeScheduleUnit(opts: ScheduleUnitOpts): void {
+function writeScheduleUnit(opts: ScheduleUnitOpts): UnitInstallResult {
   const binaryArgs = resolveBinaryArgs();
   // #276: verify the scheduled nightly/capture can run before writing its unit.
   verifySupervisorRuntime(binaryArgs);
@@ -2624,8 +3485,11 @@ ${scheduleBlock}
       try { execSync(`launchctl unload ${plistPath} 2>/dev/null`, { stdio: "pipe" }); } catch { /* not loaded */ }
       execSync(`launchctl load ${plistPath}`, { stdio: "pipe" });
       console.log(`  ✓ Installed ${opts.timerDesc} (${slotLabel})`);
+      return { ok: true, files: [plistPath] };
     } catch {
-      console.log(`  ⚠ Could not load plist. Load manually: launchctl load ${plistPath}`);
+      const manualCommand = `launchctl load ${plistPath}`;
+      console.log(`  ⚠ Could not load plist. Load manually: ${manualCommand}`);
+      return { ok: false, manualCommand, files: [plistPath] };
     }
   } else if (os === "linux") {
     const configDir = join(homedir(), ".config", "systemd", "user");
@@ -2677,13 +3541,18 @@ WantedBy=timers.target`;
       execSync("systemctl --user daemon-reload", { stdio: "pipe" });
       execSync(`systemctl --user enable --now ${opts.unitBase}.timer`, { stdio: "pipe" });
       console.log(`  ✓ Installed ${opts.unitBase}.timer (${slotLabel})`);
+      return { ok: true, files: [servicePath, timerPath] };
     } catch {
-      console.log(
-        `  ⚠ Could not enable ${opts.unitBase}.timer. Enable manually: ` +
-        `systemctl --user enable --now ${opts.unitBase}.timer`,
-      );
+      const manualCommand = `systemctl --user enable --now ${opts.unitBase}.timer`;
+      console.log(`  ⚠ Could not enable ${opts.unitBase}.timer. Enable manually: ${manualCommand}`);
+      return { ok: false, manualCommand, files: [servicePath, timerPath] };
     }
   }
+  // Neither systemd nor launchd: nothing was written. Say so, with the command
+  // to schedule by hand — silent before #670, which read as "installed".
+  const manualCommand = [...binaryArgs, ...opts.nightlyArgs].join(" ");
+  console.log(`  ⚠ Unsupported platform: ${os}. Schedule the nightly manually: ${manualCommand}`);
+  return { ok: false, manualCommand, files: [] };
 }
 
 /**
@@ -2729,15 +3598,16 @@ export function removeCaptureWatchdogTimer(): void {
 /**
  * Install the CONSOLIDATION timer (full `nightly`). Reuses the existing
  * `hicortex-nightly` unit name (repurposed from the pre-0.17 single full-nightly).
+ * Returns the unit's install outcome so the caller can fail the run (#664/#670).
  */
-export function installConsolidationTimer(hours: number[]): void {
+export function installConsolidationTimer(hours: number[]): UnitInstallResult {
   // #405: DERIVED from the run deadline — nightlyTimeBudgetMinutes + 60 min
   // slack. The old fixed 360 was prose-coupled to the old call budget (raise
   // together!); now the unit backstop tracks the deadline it is backing.
   // Backstop only (NOT an operating limit) — the slack absorbs backup +
   // telemetry + a slow shutdown after the deadline stops the stages.
   const timeoutMin = resolveNightlyTimeBudgetMinutes(readInstallConfig()) + 60;
-  writeScheduleUnit({
+  const result = writeScheduleUnit({
     unitBase: "hicortex-nightly",
     plistLabel: "com.gamaze.hicortex-nightly",
     serviceDesc: "Hicortex Nightly (capture + consolidate)",
@@ -2752,6 +3622,7 @@ export function installConsolidationTimer(hours: number[]): void {
   // timeout would hard-kill legitimate deadline-bounded runs). Detect and
   // warn — removal is a deploy-time ops step, not an init action.
   warnSystemdDropInShadow("hicortex-nightly", timeoutMin);
+  return result;
 }
 
 /** Read the install-time config (~/.hicortex/config.json), null-tolerant. */

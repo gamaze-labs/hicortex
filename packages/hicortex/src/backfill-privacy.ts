@@ -59,7 +59,7 @@ import {
   matchesConfidentialPath,
   type ConfidentialPathPattern,
 } from "./classification.js";
-import { resolveSpaces, type SpaceDef } from "./spaces.js";
+import { resolveSpaces, activeSpaces, type SpaceDef } from "./spaces.js";
 import { REFLECTION_PRIVACY_LINE_CONFIDENTIAL } from "./prompts.js";
 
 const HICORTEX_HOME = hicortexHome();
@@ -200,8 +200,12 @@ export function planBackfill(
 }
 
 /** The generalized core: per-space agent groups (config order, first space
- *  claims) then per-space path groups. Shared rows only — never demotes. */
+ *  claims) then per-space path groups. Shared rows only — never demotes.
+ *  #668: ARCHIVED spaces claim nothing — `hicortex backfill-spaces` must not
+ *  stamp rows INTO a frozen space (the stamp would be invisible and inert
+ *  until unarchive, and the row was better left shared meanwhile). */
 function planSpaceBackfill(db: Database.Database, spaces: SpaceDef[]): BackfillGroup[] {
+  const spacesActive = activeSpaces(spaces);
   const memoryAgents = readSourceAgents(db, "memories");
   const queuedAgents = readSourceAgents(db, "distill_queue");
 
@@ -221,7 +225,7 @@ function planSpaceBackfill(db: Database.Database, spaces: SpaceDef[]): BackfillG
   const groups: BackfillGroup[] = [];
   // AGENT GROUPS — spaces in CONFIG ORDER (the first space whose members
   // match claims the row), one group per (space, observed source_agent).
-  for (const space of spaces) {
+  for (const space of spacesActive) {
     for (const [agent] of memoryAgents) {
       if (!isConfidentialSourceAgent(agent, space.members)) continue;
       const memIds = (pendingMemIds.all(agent) as Array<{ id: string }>)
@@ -254,7 +258,7 @@ function planSpaceBackfill(db: Database.Database, spaces: SpaceDef[]): BackfillG
       groups.push({ space: space.id, sourceAgent: agent, memoryRows: 0, queuedRows: queueIds.length });
     }
   }
-  groups.push(...planPathGroups(db, spaces, agentClaimedMem, agentClaimedQueue));
+  groups.push(...planPathGroups(db, spacesActive, agentClaimedMem, agentClaimedQueue));
   groups.sort((a, b) => b.memoryRows - a.memoryRows || a.sourceAgent.localeCompare(b.sourceAgent));
   return groups;
 }

@@ -30,8 +30,8 @@
  */
 
 import { timingSafeEqual } from "node:crypto";
-import { sanitizeAgentId } from "./identity-store.js";
-import { resolveSpaces, type SpaceDef } from "./spaces.js";
+import { sanitizeAgentId, normalizeAgentId } from "./identity-store.js";
+import { resolveSpaces, isArchivedSpace, type SpaceDef } from "./spaces.js";
 import {
   resolveExplicitLlmConfig,
   resolveSavedLlmConfig,
@@ -330,6 +330,19 @@ export function resolveConfidentialMarkerKey(
  * every cross-edge binding is a hoisted `function` declaration used only
  * inside other function bodies, never at module-evaluation time, so neither
  * evaluation order can observe an uninitialized binding.
+ *
+ * #668 — ARCHIVED spaces are skipped in arms (a) and (b): a delivery matching
+ * an archived space's pattern or naming its member falls through to the next
+ * matching space or 'standard' — never the archived id, never dropped
+ * ("nothing new lands in it"). Arm (c) is UNCHANGED, by owner ruling: while
+ * the reserved 'confidential' space is archived, a VALIDLY marked delivery
+ * still stamps 'confidential' — re-routing it to the shared pool would leak
+ * confidential material, and a 503 would stall that workspace's capture
+ * cursor for the whole archive duration. The marked row is then HELD by the
+ * drain (distill-queue.ts `archivedSpaces`) and distilled on unarchive. This
+ * is the one place where "nothing new lands in it" is not literal; it is
+ * confined to the reserved id with an active marker key, and the confidential
+ * space's OWN members/paths arms DO stop assigning.
  */
 export function deriveIntakeSpace(
   sourceAgent: string | null | undefined,
@@ -337,9 +350,11 @@ export function deriveIntakeSpace(
   signals?: IntakeWorkspaceSignals,
 ): MemoryPrivacy {
   for (const space of spaces) {
+    if (isArchivedSpace(space)) continue;
     if (matchesConfidentialPath(signals?.workspacePath, space.paths)) return space.id;
   }
   for (const space of spaces) {
+    if (isArchivedSpace(space)) continue;
     if (isConfidentialSourceAgent(sourceAgent, space.members)) return space.id;
   }
   if (
@@ -430,18 +445,19 @@ export interface IntakeWorkspaceSignals {
  * The read-side membership check: is the requester a circle member? Absent,
  * blank, or unknown `agent` → false (fail-closed: an unknown id can never
  * widen visibility, exactly like the identity layer's mode resolution). The
- * `agent` value is sanitized first so a wire id arrives in the roster's
- * namespace (`Nova` → `nova`); note sanitizeAgentId also collapses inner
- * separators, so `hermes/nova` sent as a requester id reads as `hermes-nova`
- * — the read side intentionally matches BARE ids only (plugins send their
- * resolved profile name, not their capture-side qualified stamp).
+ * `agent` value goes through normalizeAgentId (#661) so a wire id arrives in
+ * the roster's namespace: a slash-free id folds like sanitizeAgentId (`Nova`
+ * → `nova`), and a harness-qualified requester id resolves to its BARE form
+ * (`hermes/atlas` → `atlas`) — the read side is lenient, the identity is the
+ * agent, not the harness. A multi-slash id (`a/b/c`) is not the qualified
+ * form and resolves to nothing — fail-closed.
  */
 export function isCircleMember(
   agent: string | null | undefined,
   roster: string[],
 ): boolean {
   if (!agent || roster.length === 0) return false;
-  const id = sanitizeAgentId(agent);
+  const id = normalizeAgentId(agent);
   return id !== null && roster.includes(id);
 }
 
@@ -570,6 +586,13 @@ export interface SpaceLlmBundle {
  *      does), else resolved here;
  *   3. else null — the space's deliveries and consolidation work HOLD
  *      (spaceHoldWarnings names it), never the main model.
+ *
+ * #668: an ARCHIVED space gets a null entry regardless of its config — its
+ * model is never even constructed for it (fail-closed: any per-space stage
+ * that consults this map holds for the space by construction, so the freeze
+ * does not depend on a client being absent). The id stays IN the map (a null
+ * entry, not a missing one) so "configured" and "has a client" stay two
+ * different questions. carrySpaceLlmClients rebuilds it on unarchive.
  */
 export function buildSpaceLlms(
   savedConfig: Record<string, unknown> | null | undefined,
@@ -585,6 +608,12 @@ export function buildSpaceLlms(
     // The confidential space flows through LlmPair.confidential — stamping it
     // here too would give one endpoint two breaker states.
     if (space.id === "confidential") continue;
+    // #668: archived → a null entry, whatever the config says.
+    if (isArchivedSpace(space)) {
+      clients.set(space.id, null);
+      configs.set(space.id, null);
+      continue;
+    }
     if (space.llm) {
       const config = resolveExplicitLlmConfig({
         llmBaseUrl: space.llm.baseUrl,
@@ -615,6 +644,35 @@ export function buildSpaceLlms(
     }
   }
   return { clients, configs };
+}
+
+/**
+ * Carry SURVIVING spaces' client objects across a live re-resolve (#662).
+ * buildSpaceLlms constructs a FRESH LlmClient per explicit-llm space, and the
+ * admin write routes rebuild the maps after every create/edit/delete/rename
+ * — a recreated client resets its breaker / single-flight state on an
+ * UNRELATED change. For each id in `next`: when the previous maps hold a
+ * non-null client for it AND its effective config is unchanged (JSON-equal —
+ * the same construction path yields the same key order), the previous client
+ * object is reused; every other entry (a new id, a changed config, null →
+ * client) takes the new bundle's. Removed ids are simply absent from `next`.
+ * Pure — neither input is mutated; the result is a new bundle.
+ */
+export function carrySpaceLlmClients(
+  prevClients: ReadonlyMap<string, LlmClient | null>,
+  prevConfigs: ReadonlyMap<string, LlmConfig | null>,
+  next: SpaceLlmBundle,
+): SpaceLlmBundle {
+  const clients = new Map<string, LlmClient | null>();
+  for (const [id, client] of next.clients) {
+    const prev = prevClients.get(id);
+    const unchanged =
+      prev !== null &&
+      prev !== undefined &&
+      JSON.stringify(prevConfigs.get(id)) === JSON.stringify(next.configs.get(id));
+    clients.set(id, unchanged ? prev : client);
+  }
+  return { clients, configs: new Map(next.configs) };
 }
 
 /**
@@ -766,6 +824,10 @@ export function warnIfCircleUnconfigured(opts: {
  * space is deliberately NOT handled here (it flows through the confidential
  * field and warnIfCircleUnconfigured owns its warning — one warning per
  * exposure, never two).
+ *
+ * #668: ARCHIVED spaces are skipped — a frozen space has a null client by
+ * design (buildSpaceLlms) and must raise no "no model" noise at boot or in
+ * the nightly funnel.
  */
 export function spaceHoldWarnings(
   spaces: SpaceDef[],
@@ -778,6 +840,7 @@ export function spaceHoldWarnings(
   const out: string[] = [];
   for (const space of spaces) {
     if (space.id === "confidential") continue;
+    if (isArchivedSpace(space)) continue;
     if (clients.get(space.id)) continue;
     const active =
       (opts.rowsBySpace.get(space.id) ?? 0) > 0 ||

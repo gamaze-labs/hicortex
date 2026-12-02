@@ -40,6 +40,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { initDb, resolveDbPath } from "./db.js";
 import { loadState, updateState } from "./state.js";
+import { resolveSpaces, archivedSpaceIds } from "./spaces.js";
 import * as storage from "./storage.js";
 import {
   LlmClient,
@@ -254,6 +255,14 @@ export async function runClassifyDomains(
     // conjoined OUTSIDE the parenthesized OR group, same as the nightly
     // stageContentDomains twin. --all stays a wholesale operator re-judge.
     const placeholders = domains.map(() => "?").join(", ");
+    // #668: rows of ARCHIVED spaces are out of scope (frozen — tags, weights
+    // and primary stay as they are); the predicate trails scopeSql so its
+    // params sit right before the LIMIT argument. Same config the command reads.
+    const archivedIds = [...archivedSpaceIds(resolveSpaces(config ?? null).spaces)];
+    const archivedSql =
+      archivedIds.length > 0
+        ? ` AND COALESCE(NULLIF(privacy, ''), 'standard') NOT IN (${archivedIds.map(() => "?").join(", ")})`
+        : "";
     const scopeSql = all
       ? "rowid > ?"
       : `rowid > ? AND COALESCE(status, '') != 'absorbed' ` +
@@ -261,7 +270,7 @@ export async function runClassifyDomains(
         `OR id NOT IN (SELECT DISTINCT memory_id FROM memory_tags))`;
     const batchStmt = db.prepare(
       `SELECT rowid AS __rowid, id, content, project, domain, privacy FROM memories
-       WHERE ${scopeSql} ORDER BY rowid ASC LIMIT ?`,
+       WHERE ${scopeSql}${archivedSql} ORDER BY rowid ASC LIMIT ?`,
     );
 
     // Set true when the classifier returns null (infra error): finish the
@@ -270,7 +279,9 @@ export async function runClassifyDomains(
     let infraAbort = false;
 
     for (;;) {
-      const params = all ? [cursor, batchSize] : [cursor, ...domains.map((d) => d.name), batchSize];
+      const params = all
+        ? [cursor, ...archivedIds, batchSize]
+        : [cursor, ...domains.map((d) => d.name), ...archivedIds, batchSize];
       const rows = batchStmt.all(...params) as Array<{
         __rowid: number;
         id: string;

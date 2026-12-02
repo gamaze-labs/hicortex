@@ -88,7 +88,7 @@
 import type Database from "better-sqlite3";
 import type { LlmClient, LlmUsage } from "./llm.js";
 import { clientForPool, type LlmPair } from "./classification.js";
-import { spaceOf } from "./spaces.js";
+import { spaceOf, archivedSpaceRefusal, hiddenMemoryRefusal } from "./spaces.js";
 import type { Memory, ConsolidationReport, ResolutionBandStat } from "./types.js";
 import type { EmbedFn } from "./retrieval.js";
 import { l2ToCosine, cosineBetweenVectors } from "./retrieval.js";
@@ -213,6 +213,15 @@ export interface ReconsolidationOptions {
    * never judged on the standard client.
    */
   spaceClients?: Map<string, LlmClient | null>;
+  /**
+   * #668: archived space ids (archivedSpaceIds over the resolved list). Rows
+   * of those spaces are excluded from the candidate scan beside the absorbed
+   * predicate — an archived row is never re-judged, never rewritten, never
+   * absorbed, and (threaded to the merge zone) never merged. Its KNN/scout
+   * neighbours are same-space by construction, so no LIVE candidate can pair
+   * with it either. Absent = every pre-#668 caller.
+   */
+  archivedSpaces?: ReadonlySet<string>;
 }
 
 /** The stage report (typed once, in ConsolidationReport — field list there). */
@@ -524,22 +533,44 @@ export type ExplicitMarkCheck =
  * Validate an explicit mark target BEFORE anything is written (AC1: on an
  * unknown/ambiguous id the WHOLE request fails and nothing is stored).
  * httpStatus is the REST code; the MCP tool reuses the message verbatim.
+ *
+ * #668: a target whose space is ARCHIVED is refused (409, the absorbed
+ * posture) — a mark writes a link + a status on the target, and a frozen row
+ * may receive neither. `archivedSpaces` is the resolved archived set
+ * (archivedSpaceIds over the boot-resolved list); the EMPTY set refuses
+ * nothing.
+ *
+ * #671: a mark is a WRITE on the target — the caller's visible set rides in
+ * as `visibleSpaces`, and a target the caller may not see answers the EXACT
+ * unknown-target answer (`target not found or ambiguous`), BEFORE the
+ * absorbed/archived refusals: no id prefix, no space name, no 409 confirms
+ * it. Both sets are REQUIRED — the only production callers are the two
+ * /ingest surfaces and both thread them (the archived set from
+ * archivedSpaceIds, the visible one from the requester seam: REST `?agent=`,
+ * MCP `undefined` — shared-only); the EMPTY visible set is the shared-only
+ * posture, and a forgotten argument is a compile error, never a silently
+ * open check.
  */
 export function checkExplicitMarkTarget(
   db: Database.Database,
   input: ExplicitMarkInput,
+  archivedSpaces: ReadonlySet<string>,
+  visibleSpaces: ReadonlySet<string>,
 ): ExplicitMarkCheck {
+  const unknownAnswer = `${input.kind} target not found or ambiguous: ${input.target}`;
   const targetId = storage.resolveMemoryId(db, input.target);
   if (!targetId) {
-    return {
-      ok: false,
-      httpStatus: 404,
-      error: `${input.kind} target not found or ambiguous: ${input.target}`,
-    };
+    return { ok: false, httpStatus: 404, error: unknownAnswer };
   }
   const target = storage.getMemory(db, targetId);
   if (!target) {
     return { ok: false, httpStatus: 404, error: `${input.kind} target not found: ${input.target}` };
+  }
+  // #671: the hidden check precedes every other refusal — the answer is the
+  // unknown-target sentence, never composed here.
+  const hidden = hiddenMemoryRefusal(target.privacy, visibleSpaces, unknownAnswer);
+  if (hidden) {
+    return { ok: false, httpStatus: 404, error: hidden };
   }
   if (target.status === "absorbed") {
     return {
@@ -548,6 +579,10 @@ export function checkExplicitMarkTarget(
       error: `${input.kind} target ${targetId.slice(0, 8)} is absorbed (invisible to recall) — roll back the absorbing rewrite first (hicortex history --rollback)`,
     };
   }
+  const archived = archivedSpaceRefusal(target.privacy, archivedSpaces);
+  if (archived) {
+    return { ok: false, httpStatus: 409, error: `${input.kind} target ${targetId.slice(0, 8)}: ${archived}` };
+  }
   return { ok: true, targetId };
 }
 
@@ -555,14 +590,19 @@ export function checkExplicitMarkTarget(
  * Apply a validated explicit mark: link old → new + status on the old memory.
  * Deterministic — no LLM. Link strength 1.0: an operator-declared mark, not a
  * measured cosine. `corrects` → `corrected_by` + status `retracted`;
- * `supersedes` → `superseded_by` + status `superseded` (AC1).
+ * `supersedes` → `superseded_by` + status `superseded` (AC1). #671: the
+ * caller's visible set rides along — REQUIRED, like the archived set and
+ * the check they feed — and the internal re-check refuses a hidden target
+ * exactly as the pre-validation did.
  */
 export function applyExplicitMark(
   db: Database.Database,
   newMemoryId: string,
   input: ExplicitMarkInput,
+  archivedSpaces: ReadonlySet<string>,
+  visibleSpaces: ReadonlySet<string>,
 ): void {
-  const check = checkExplicitMarkTarget(db, input);
+  const check = checkExplicitMarkTarget(db, input, archivedSpaces, visibleSpaces);
   if (!check.ok) {
     throw new Error(`applyExplicitMark: unvalidated mark refused — ${check.error}`);
   }
@@ -1009,13 +1049,24 @@ export async function stageReconsolidation(
   // supersession scan (its shape gate would miss exactly these pairs).
   // Absorbed rows are
   // excluded: they are invisible to recall and must not re-enter judgment.
+  // #668: ARCHIVED-space rows are excluded beside them — a frozen row is
+  // never a candidate (never judged, rewritten or absorbed), and its
+  // neighbours are same-space by construction so no live candidate pairs
+  // with it. Like absorbed rows they are skipped by the advancing cursor;
+  // the stamp is normalized in SQL exactly as spaceOf does (NULL-safe).
+  const archived = options.archivedSpaces;
+  const archivedIds = archived && archived.size > 0 ? [...archived] : [];
+  const archivedPredicate =
+    archivedIds.length > 0
+      ? ` AND COALESCE(NULLIF(privacy, ''), 'standard') NOT IN (${archivedIds.map(() => "?").join(", ")})`
+      : "";
   const rows = db
     .prepare(
       `SELECT rowid AS __rowid, * FROM memories
-       WHERE rowid > ? AND COALESCE(status, '') != 'absorbed'
+       WHERE rowid > ? AND COALESCE(status, '') != 'absorbed'${archivedPredicate}
        ORDER BY rowid ASC`,
     )
-    .all(startCursor) as Array<Memory & { __rowid: number }>;
+    .all(startCursor, ...archivedIds) as Array<Memory & { __rowid: number }>;
 
   let scanned = 0;
   let pairsEvaluated = 0;
@@ -1572,7 +1623,7 @@ export async function stageReconsolidation(
                     );
                     break;
                   }
-                  const result = mergeMemoryIds(db, [pair.oldId, pair.newId]);
+                  const result = mergeMemoryIds(db, [pair.oldId, pair.newId], options.archivedSpaces);
                   if (result.ok) {
                     mergePairsApplied++;
                     console.log(
@@ -1605,7 +1656,9 @@ export async function stageReconsolidation(
                   }
                   // "no_members": a member vanished/was absorbed since the
                   // verdict — nothing to merge, nothing to hold; the cursor
-                  // advances past it.
+                  // advances past it. #668 "archived_space" lands here too:
+                  // a defensive backstop (the scan never yields an archived
+                  // candidate) — both kept, the cursor advances.
                 }
               }
             } finally {
@@ -1815,7 +1868,7 @@ export async function stageReconsolidation(
                 );
                 break;
               }
-              const result = mergeMemoryIds(db, [pair.oldId, pair.newId]);
+              const result = mergeMemoryIds(db, [pair.oldId, pair.newId], options.archivedSpaces);
               if (result.ok) {
                 mergePairsApplied++;
                 console.log(
@@ -1866,6 +1919,8 @@ export async function stageReconsolidation(
     dryRun,
     acquireLock: options.acquireLock,
     deadline,
+    // #668: a cluster with any archived member is refused whole.
+    excludeSpaces: options.archivedSpaces,
   });
 
   // Report snapshot: the deterministic band (from the zone's own numbers —

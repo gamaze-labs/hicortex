@@ -13,6 +13,7 @@
 
 import express from "express";
 import { join as pathJoin } from "node:path";
+import { mkdirSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { z } from "zod";
@@ -21,16 +22,17 @@ import type Database from "better-sqlite3";
 import { initDb, getStats, resolveDbPath } from "./db.js";
 import { resolveExplicitLlmConfig, applyTierTuningOverlay, LlmClient, findClaudeBinary, claudeCliConfig, type LlmConfig } from "./llm.js";
 import { initFeatures } from "./features.js";
-import { warnIgnoredConfigKeys, readStrictBoolean, readUnitIntervalConfig } from "./config-read.js";
+import { warnIgnoredConfigKeys, readStrictBoolean, readUnitIntervalConfig, readNonNegativeConfig } from "./config-read.js";
 import { localhostBypassEnabled, writeLocalhostBypassMarker } from "./localhost-bypass.js";
 import { checkHostedBoot, shouldEmitBypassWarning } from "./hosted-boot.js";
 import { initTokenBudget, isTokenBudgetExceeded, recordDistillUsage } from "./token-budget.js";
 import { hicortexHome } from "./paths.js";
+import { DEFAULT_BIND_HOST, DEFAULT_SERVER_PORT } from "./server-defaults.js";
 import { loadState, migrateLegacyState } from "./state.js";
 import { embed, warmEmbedder } from "./embedder.js";
 import * as storage from "./storage.js";
 import { getNeighbors, shortestPath, detectHubs, exportGraph, EXPORT_DEFAULT_LIMIT } from "./graph.js";
-import { createAuthMiddleware, vizHandler, vizVendorHandler, identityUiHandler, dashboardHandler } from "./viz.js";
+import { createAuthMiddleware, vizHandler, vizVendorHandler, dashboardHandler } from "./viz.js";
 import {
   dashboardDataHandler,
   dashboardFieldHandler,
@@ -92,6 +94,7 @@ import {
   deriveIntakeSpace,
   buildConfidentialLlm,
   buildSpaceLlms,
+  carrySpaceLlmClients,
   warnIfCircleUnconfigured,
   spaceHoldWarnings,
   confidentialMarkerKeyNote,
@@ -100,9 +103,46 @@ import {
 } from "./classification.js";
 import { ensureAndPersistAgentId, loadConfigStrict, persistConfigUpdates } from "./init.js";
 import { handleMarkerKeyGet, handleMarkerKeyPut } from "./marker-key-api.js";
-import { handleSpacesGet, handleSpacesAssign, handleSpacesUnassign } from "./spaces-api.js";
+import {
+  handleSpacesGet,
+  handleSpacesAssign,
+  handleSpacesUnassign,
+  resolveSpacesLimit,
+  planSpaceCreate,
+  planSpacePatch,
+  planSpaceDelete,
+  planSpaceRename,
+  planSpaceArchive,
+  planSpaceUnarchive,
+  spaceRemovalPatch,
+  spaceRenamePatch,
+  spaceArchivePatch,
+  spaceUnarchivePatch,
+  hasSpaceEntry,
+  type SpacesPlan,
+  type SpaceArchivePlan,
+  type SpaceEntryEcho,
+  type SpaceStoredCounts,
+} from "./spaces-api.js";
+import {
+  countSpaceRows,
+  restampSpace,
+  unrestampSpace,
+  deleteSpaceRows,
+  spaceRowCounts,
+  type SpaceRowCounts,
+  type SpaceRestampResult,
+  type SpaceDeleteCounts,
+} from "./spaces-store.js";
+import {
+  createBackup,
+  pruneBackupArtifacts,
+  DEFAULT_BACKUP_RETENTION,
+  type CreateBackupOptions,
+  type CreateBackupResult,
+} from "./backup.js";
 import { recordObservedAgentSighting, listObservedAgents } from "./observed-agents.js";
-import { resolveSpaces, knownSpaceIds, spaceOf, spacesForMember, isVisiblePrivacy, unknownStoredSpaceIds, type SpaceDef } from "./spaces.js";
+import { resolveSpaces, knownSpaceIds, spaceOf, spacesForMember, isVisiblePrivacy, hiddenMemoryRefusal, unknownStoredSpaceIds, archivedSpaceIds, archivedSpaceRefusal, activeSpaces, isArchivedSpace, type SpaceDef } from "./spaces.js";
 import type { MemorySearchResult } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -188,11 +228,13 @@ let confidentialPathPatterns: ConfidentialPathPattern[] = [];
 // default. The compare itself lives in classification.ts (timing-safe).
 let confidentialMarkerKey: string | null = null;
 // #642: the resolved spaces (the `spaces` config map + the legacy-materialized
-// confidential space — see spaces.ts), resolved once at boot at the SAME
-// confidential seam (restart to apply). Empty = zero-space install: intake
-// stamping, read gates, and prompts stay byte-identical to the #332 release
-// (AC-1). deriveIntakeSpace consumes the ordered list; knownSpaceIds feeds
-// the write boundary's known set.
+// confidential space — see spaces.ts), resolved at boot at the SAME
+// confidential seam and RE-RESOLVED IN PLACE by every admin write route
+// (#662: assign/unassign + create/edit/delete/rename — no restart; only a
+// hand edit of config.json still needs one). Empty = zero-space install:
+// intake stamping, read gates, and prompts stay byte-identical to the #332
+// release (AC-1). deriveIntakeSpace consumes the ordered list; knownSpaceIds
+// feeds the write boundary's known set.
 let resolvedSpaces: SpaceDef[] = [];
 let spaceById: Map<string, SpaceDef> = new Map();
 
@@ -237,6 +279,17 @@ const requesterVisibleSpaces = (rawAgent: unknown): Set<string> =>
     db ? recordObservedAgentSighting(db, rawAgent) : null,
     resolvedSpaces,
   );
+
+/**
+ * #668 — the daemon's live ARCHIVED set, derived from the same module list on
+ * every call (so an admin archive/unarchive flips the write guards on the
+ * NEXT request, like the read gate). The ONE input every per-memory write
+ * guard below consults through archivedSpaceRefusal: REST /update /enrich
+ * /delete, the MCP hicortex_update / hicortex_delete tools, and the two
+ * /ingest explicit-mark sites (via checkExplicitMarkTarget). Empty on an
+ * install with no archived space — every guard refuses nothing.
+ */
+const archivedSpacesNow = (): ReadonlySet<string> => archivedSpaceIds(resolvedSpaces);
 
 // Cache detectChunkSize results keyed by "<provider>/<model>@<baseUrl>" so we
 // probe each endpoint once per server boot rather than once per /distill request.
@@ -395,7 +448,10 @@ export function createMcpServer(): McpServer {
         let explicitMark: ExplicitMarkInput | undefined;
         if (rawMark !== undefined) {
           explicitMark = { kind: corrects !== undefined ? "corrects" : "supersedes", target: rawMark };
-          const check = checkExplicitMarkTarget(db, explicitMark);
+          // #671: a mark is a write on the TARGET — the tool carries no
+          // identity, so the visible set is shared-only and a target the
+          // caller may not see answers the EXACT unknown-target text.
+          const check = checkExplicitMarkTarget(db, explicitMark, archivedSpacesNow(), requesterVisibleSpaces(undefined));
           if (!check.ok) {
             return { content: [{ type: "text" as const, text: `Ingest failed: ${check.error}` }], isError: true };
           }
@@ -415,7 +471,7 @@ export function createMcpServer(): McpServer {
           // zero-space installs, space-aware when configured.
           privacy: deriveIntakeSpace("claude-code/manual", resolvedSpaces),
         });
-        if (explicitMark) applyExplicitMark(db, id, explicitMark);
+        if (explicitMark) applyExplicitMark(db, id, explicitMark, archivedSpacesNow(), requesterVisibleSpaces(undefined));
         return { content: [{ type: "text" as const, text: `Memory stored (id: ${id.slice(0, 8)})${explicitMark ? ` — marked as ${explicitMark.kind === "corrects" ? "correcting" : "superseding"} ${explicitMark.target}` : ""}` }] };
       } catch (err) {
         return { content: [{ type: "text" as const, text: `Ingest failed: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
@@ -440,11 +496,32 @@ export function createMcpServer(): McpServer {
         const fullId = resolveMemoryId(db, id);
         if (!fullId) return { content: [{ type: "text" as const, text: `Memory not found: ${id}` }], isError: true };
 
+        // #671: a memory the caller may not see IS a memory that does not
+        // exist — the space check rides the same seam the read tools use
+        // (MCP calls carry no identity, so the visible set is shared-only,
+        // the #642 AC-6 rule) and answers the EXACT not-found text above,
+        // BEFORE the absorbed/archived refusals: no id prefix, no space
+        // name, no 409 distinguishes a hidden row from a missing one. The
+        // one helper (hiddenMemoryRefusal) owns the contract — the sentence
+        // is the caller's own unknown-id text, never composed here.
+        const target = storage.getMemory(db, fullId);
+        const hidden = hiddenMemoryRefusal(target?.privacy ?? "standard", requesterVisibleSpaces(undefined), `Memory not found: ${id}`);
+        if (hidden) {
+          return { content: [{ type: "text" as const, text: hidden }], isError: true };
+        }
+
         // #384: absorbed memories are invisible evidence — an update would
         // re-embed and resurrect them. Refuse; roll back the rewrite first.
-        const target = storage.getMemory(db, fullId);
         if (target?.status === "absorbed") {
           return { content: [{ type: "text" as const, text: `Memory ${fullId.slice(0, 8)} is absorbed (folded into a corrected memory) — roll back the absorbing rewrite first (hicortex history --rollback)` }], isError: true };
+        }
+
+        // #668: a row in an ARCHIVED space is frozen — refuse BEFORE any write
+        // and BEFORE the `Changed: "<content>"` echo below (the refusal text
+        // names the space, never the row's content).
+        const archivedReason = archivedSpaceRefusal(target?.privacy, archivedSpacesNow());
+        if (archivedReason) {
+          return { content: [{ type: "text" as const, text: `Memory ${fullId.slice(0, 8)}: ${archivedReason}` }], isError: true };
         }
 
         const fields: Record<string, unknown> = {};
@@ -493,10 +570,24 @@ export function createMcpServer(): McpServer {
         const fullId = resolveMemoryId(db, id);
         if (!fullId) return { content: [{ type: "text" as const, text: `Memory not found: ${id}` }], isError: true };
 
+        // #671: the not-found contract of hicortex_update — MCP calls carry
+        // no identity, so anything outside the shared pool is a missing row,
+        // answered before the archived refusal below. The tool also never
+        // echoes the deleted content: the id and a confirmation only.
         const memory = storage.getMemory(db, fullId);
+        const hidden = hiddenMemoryRefusal(memory?.privacy ?? "standard", requesterVisibleSpaces(undefined), `Memory not found: ${id}`);
+        if (hidden) {
+          return { content: [{ type: "text" as const, text: hidden }], isError: true };
+        }
+
+        // #668: a row in an ARCHIVED space is frozen — refuse BEFORE the
+        // delete (the refusal names the space, never the row's content).
+        const archivedReason = archivedSpaceRefusal(memory?.privacy, archivedSpacesNow());
+        if (archivedReason) {
+          return { content: [{ type: "text" as const, text: `Memory ${fullId.slice(0, 8)}: ${archivedReason}` }], isError: true };
+        }
         storage.deleteMemory(db, fullId);
-        const preview = memory?.content?.slice(0, 200) ?? "(unknown)";
-        return { content: [{ type: "text" as const, text: `Memory deleted (id: ${fullId.slice(0, 8)}). Content was: ${preview}` }] };
+        return { content: [{ type: "text" as const, text: `Memory deleted (id: ${fullId.slice(0, 8)})` }] };
       } catch (err) {
         return { content: [{ type: "text" as const, text: `Delete failed: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
@@ -801,7 +892,7 @@ export function makeBodyLimitErrorHandler(limitMb: number): express.ErrorRequest
  * Content-Length, so this gate cannot see it — those requests still buffer up
  * to the parser limit inside express.json (bounded per request, no
  * concurrency cap here). Full pre-auth bounding lives in the hosted router's
- * webhook path (stripe.ts); the tenant data plane trusts its bearer
+ * webhook path; the tenant data plane trusts its bearer
  * (self-hosted threat model) or sits behind the provider's edge (hosted).
  */
 export function makeContentLengthGate(limitBytes: number): express.RequestHandler {
@@ -816,14 +907,777 @@ export function makeContentLengthGate(limitBytes: number): express.RequestHandle
   };
 }
 
+// ---------------------------------------------------------------------------
+// #662 — the Spaces admin write routes: create, edit, delete, rename-id
+// ---------------------------------------------------------------------------
+
+/**
+ * The I/O seams the #662 write routes run through. The daemon passes its
+ * real implementations (fresh config read, persistConfigUpdates, createBackup,
+ * the module-var live re-resolve); tests import the SAME factory and inject
+ * at the same points — so what the tests exercise is exactly what production
+ * mounts, never a mirror that can drift.
+ */
+export interface SpacesAdminRouteDeps {
+  /** HICORTEX_HOME — config.json lives here; the destructive verbs write
+   *  their backups under <stateDir>/backups. */
+  stateDir: string;
+  /** The live DB handle (null before boot → the routes answer 503). */
+  db: () => Database.Database | null;
+  /** A FRESH config read per request — every plan sees the file as it is
+   *  now, never a boot snapshot (the assign/unassign precedent). */
+  readConfig: () => Record<string, unknown> | null;
+  /** persistConfigUpdates: replaces ONLY the `spaces` key, returns the
+   *  merged config. THROWS on a malformed/unwritable file — the caller's
+   *  policy (see each route's failure branch). */
+  persist: (patch: { spaces: Record<string, unknown> }) => Record<string, unknown>;
+  /** The edition limit source (resolveSpacesLimit by default — the one
+   *  seam the licensing release will fill). */
+  limits?: (used: number) => { used: number; cap: number | null };
+  /**
+   * The destructive verbs' backup (createBackup by default). A parameter so
+   * the failure branch is testable without breaking a disk — the real route
+   * and the test share the same shape.
+   */
+  backup?: (opts: CreateBackupOptions) => Promise<CreateBackupResult>;
+  /** Private dir for the backup's transient DB snapshot (tests — vitest runs
+   *  files in parallel; a shared-tmpdir snapshot reads as a sibling's leak).
+   *  Default: the OS tmpdir. */
+  snapshotDir?: string;
+  /**
+   * LIVE apply: the daemon computes the whole next state first
+   * (computeSpacesLiveState — re-resolve, rebuild the per-space LLM maps,
+   * carry surviving spaces' client objects) and THEN reassigns all four
+   * module vars, so a throw never leaves the spaces ahead of the clients.
+   * Runs AFTER a successful persist, so the read gate, the intake stamp and
+   * the sync /distill routing flip on the next request.
+   */
+  applyLive: (merged: Record<string, unknown>) => void;
+}
+
+/**
+ * The space verbs' backup family (#662, extended by #668):
+ * `pre-space-<verb>-<iso>.tar.gz` under <stateDir>/backups — ONE prefix for
+ * delete, rename, archive and unarchive so all prune against the same
+ * `backupRetention` count, independently of the nightly `hicortex-*.tar.gz`
+ * artifacts and the pre-dedup `.db` snapshots.
+ */
+const SPACE_OPS_BACKUP_PATTERN = /^pre-space-(delete|rename|archive|unarchive)-.*\.tar\.gz$/;
+
+/**
+ * What the destructive space verbs' backup does NOT hold — disclosed on every
+ * 200 (#662 review): createBackup packages the DB, the identity tree and the
+ * state files and EXCLUDES config.json by design (secrets). So a restore
+ * gives back the memories, never the space's settings; on delete, `removed`
+ * is the entry's non-secret shape — the thing that re-creates it by hand.
+ */
+const SPACE_OPS_BACKUP_SCOPE_BASE =
+  "The backup holds the memories, the identity tree and the state files — not the space's settings " +
+  "(members, paths, name, privacy line, per-space model), which live in config.json and are excluded by design.";
+const SPACE_OPS_BACKUP_SCOPE_DELETE =
+  SPACE_OPS_BACKUP_SCOPE_BASE + " `removed` in this response is the entry's non-secret shape — it is what re-creates the entry by hand after a restore.";
+/**
+ * #668: an archive/unarchive removes nothing, so the backup is a pre-change
+ * snapshot only — the settings are not at risk (they stay in config.json,
+ * flag and all), which the note says so nobody "restores" over a working one.
+ */
+const SPACE_OPS_BACKUP_SCOPE_ARCHIVE =
+  SPACE_OPS_BACKUP_SCOPE_BASE + " An archive removes nothing — the space's entry (with its archived flag) stays in config.json, so the backup is a pre-change snapshot only.";
+
+/** Take a pre-<verb> backup of the live DB + identity tree + state into
+ *  <stateDir>/backups, then prune that family to `backupRetention` (read
+ *  from the FRESH config like takePreDedupBackup). Returns the artifact
+ *  path; THROWS on failure (the caller answers 500 with nothing else done). */
+async function takeSpaceOpsBackup(
+  deps: SpacesAdminRouteDeps,
+  verb: "delete" | "rename" | "archive" | "unarchive",
+  handle: Database.Database,
+  fresh: Record<string, unknown> | null,
+): Promise<string> {
+  const backupDir = pathJoin(deps.stateDir, "backups");
+  mkdirSync(backupDir, { recursive: true });
+  const iso = new Date().toISOString().replace(/[:.]/g, "-");
+  const outFile = pathJoin(backupDir, `pre-space-${verb}-${iso}.tar.gz`);
+  const result = await (deps.backup ?? createBackup)({
+    db: handle,
+    home: deps.stateDir,
+    outFile,
+    snapshotDir: deps.snapshotDir,
+  });
+  const retention = readNonNegativeConfig(fresh ?? {}, "backupRetention", DEFAULT_BACKUP_RETENTION);
+  pruneBackupArtifacts(backupDir, retention, SPACE_OPS_BACKUP_PATTERN);
+  return result.path ?? outFile;
+}
+
+/** The request body's error text when it is not the JSON object the route
+ *  expects — or when express.json already refused it (its own 400 precedes). */
+const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** A trimmed string field of a JSON body, or undefined — the id the create/
+ *  rename adapters count the store under BEFORE the planner validates the
+ *  body (a missing/blank/wrong-typed field counts zeros; the planner's own
+ *  400 then answers first). */
+function trimmedBodyField(body: unknown, field: string): string | undefined {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const v = (body as Record<string, unknown>)[field];
+  return typeof v === "string" && v.trim() ? v.trim() : undefined;
+}
+
+/** The complete live state one admin write produces — all four module vars
+ *  or none (see computeSpacesLiveState). */
+export interface SpacesLiveState {
+  spaces: SpaceDef[];
+  byId: Map<string, SpaceDef>;
+  clients: Map<string, LlmClient | null>;
+  configs: Map<string, LlmConfig | null>;
+}
+
+/**
+ * Phase 1 of the live apply — compute EVERYTHING first; the caller assigns
+ * the four module vars only after this returns (phase 2). A throw in here
+ * can then never leave resolvedSpaces/spaceById ahead of spaceClients/
+ * spaceConfigs behind a "keeps running with the previous spaces" message:
+ * either the whole state is produced or nothing is touched. Pure — object
+ * construction only, no I/O. `inherited` is the daemon's confidential pair
+ * (omitted → buildSpaceLlms resolves the endpoint itself).
+ */
+export function computeSpacesLiveState(
+  merged: Record<string, unknown>,
+  prevClients: ReadonlyMap<string, LlmClient | null>,
+  prevConfigs: ReadonlyMap<string, LlmConfig | null>,
+  inherited?: { llm: LlmClient; config: LlmConfig } | null,
+): SpacesLiveState {
+  const reResolved = resolveSpaces(merged);
+  const rebuilt = buildSpaceLlms(merged, reResolved.spaces, inherited);
+  const bundle = carrySpaceLlmClients(prevClients, prevConfigs, rebuilt);
+  return { spaces: reResolved.spaces, byId: reResolved.byId, clients: bundle.clients, configs: bundle.configs };
+}
+
+/**
+ * Build the #662 write handlers. Validation + response shaping live in the
+ * pure planners (spaces-api.ts); everything here is the ordered I/O around
+ * them: fresh read → plan → persist ONLY the `spaces` key → live apply → one
+ * log line. A persist failure answers 500 NAMING the cause and states that
+ * nothing was applied live — the daemon keeps running on the previous
+ * spaces (the config file is the operator's to fix; never a silent "ok").
+ * Bearer-only by the auth middleware the daemon mounts ahead of these.
+ */
+export function createSpacesAdminRoutes(deps: SpacesAdminRouteDeps): {
+  create: express.RequestHandler;
+  patch: express.RequestHandler;
+  remove: express.RequestHandler;
+  rename: express.RequestHandler;
+  /** #668: POST /spaces/:id/archive */
+  archive: express.RequestHandler;
+  /** #668: POST /spaces/:id/unarchive */
+  unarchive: express.RequestHandler;
+} {
+  /**
+   * Live-apply a config that IS already on disk. The two outcomes are kept
+   * apart on purpose (honest failure beats a merged "could not write"): a
+   * persist that throws means nothing changed; an applyLive that throws
+   * after a successful persist means the file is ahead of the running
+   * server, which must be said out loud — the operator restarts to apply.
+   * Returns false when the named 500 went out (the caller skips its log).
+   */
+  const applyLive = (res: express.Response, merged: Record<string, unknown>, what: string): boolean => {
+    try {
+      deps.applyLive(merged);
+    } catch (err) {
+      console.error(`[hicortex] spaces: ${what} — persisted, but the live re-resolve failed: ${errText(err)}`);
+      res.status(500).json({
+        error:
+          `${what}: the change was written to config.json but could NOT be applied live — ` +
+          `the server keeps running with the previous spaces until it restarts. Cause: ${errText(err)}`,
+      });
+      return false;
+    }
+    return true;
+  };
+
+  /** Persist + live-apply a successful plan and answer it (create / edit —
+   *  nothing precedes the persist, so a throw here means nothing changed). */
+  const commit = (res: express.Response, plan: SpacesPlan, what: string): boolean => {
+    let merged: Record<string, unknown>;
+    try {
+      merged = deps.persist(plan.patch!);
+    } catch (err) {
+      console.error(`[hicortex] spaces: ${what} — config write failed: ${errText(err)}`);
+      res.status(500).json({
+        error:
+          `${what}: the change could not be written to config.json and was NOT applied live — ` +
+          `the server keeps running with the previous spaces. Cause: ${errText(err)}`,
+      });
+      return false;
+    }
+    if (!applyLive(res, merged, what)) return false;
+    res.status(plan.status).json(plan.body);
+    return true;
+  };
+
+  const create: express.RequestHandler = (req, res) => {
+    const handle = deps.db();
+    if (!handle) { res.status(503).json({ error: "Server not initialized" }); return; }
+    try {
+      const fresh = deps.readConfig();
+      // #668: the edition count is the ACTIVE spaces — an archived space does
+      // not count against the cap ("archived means not in use"), so a create
+      // is allowed while archived slots sit idle.
+      const used = activeSpaces(resolveSpaces(fresh).spaces).length;
+      // What the store already holds under the candidate id — a retired id's
+      // rows are re-claimed by the create and REPORTED, never absorbed
+      // silently (a malformed/blank id counts zeros; the planner's 400 then
+      // answers first).
+      const stored = countSpaceRows(handle, trimmedBodyField(req.body, "id") ?? "");
+      const plan = planSpaceCreate(req.body ?? null, fresh, (deps.limits ?? resolveSpacesLimit)(used), stored);
+      if (plan.status !== 201 || !plan.patch) {
+        res.status(plan.status).json(plan.body);
+        return;
+      }
+      const space = plan.body.space as SpaceEntryEcho;
+      const reclaimed = plan.body.reclaimed as SpaceStoredCounts;
+      if (!commit(res, plan, `create '${space.id}'`)) return;
+      const reclaims = reclaimed.memories + reclaimed.queued > 0;
+      console.log(
+        `[hicortex] spaces: created '${space.id}' (name "${space.name}", ${space.members.length} member(s), ` +
+          `${space.paths.length} path(s))` +
+          (reclaims
+            ? ` — RE-CLAIMS ${reclaimed.memories} stored memories (${reclaimed.lessons} lessons) and ${reclaimed.queued} queued segments ` +
+              `that were invisible; visible to its members from now on`
+            : "") +
+          ` — applied live (persisted to config.json)`
+      );
+    } catch (err) {
+      logAndSendInternalError(res, "spaces/create", err);
+    }
+  };
+
+  const patch: express.RequestHandler = (req, res) => {
+    if (!deps.db()) { res.status(503).json({ error: "Server not initialized" }); return; }
+    try {
+      const id = String(req.params.id ?? "");
+      const fresh = deps.readConfig();
+      const plan = planSpacePatch(req.body ?? null, id, fresh);
+      if (plan.status !== 200 || !plan.patch) {
+        res.status(plan.status).json(plan.body);
+        return;
+      }
+      const space = plan.body.space as SpaceEntryEcho;
+      if (!commit(res, plan, `edit '${space.id}'`)) return;
+      console.log(
+        `[hicortex] spaces: edited '${space.id}' (${(plan.changed ?? []).join(", ")}) — applied live (persisted to config.json)`
+      );
+    } catch (err) {
+      logAndSendInternalError(res, "spaces/patch", err);
+    }
+  };
+
+  /**
+   * DELETE /spaces/:id — ONE unit of work, ordered so a failure at any step
+   * leaves the space entry present and the response says exactly what
+   * happened: (1) backup FIRST — nothing else is attempted if it fails;
+   * (2) the memory policy in ONE transaction (move = two single-column
+   * re-stamps; delete = every row + its sidecars) — a throw rolls back and
+   * the entry stays; (3) ONLY THEN the config entry — after the DB commit,
+   * a failure here answers the "retry the delete" text with the backup path;
+   * (4) live apply; (5) the 200 with the counts, the backup path and the
+   * entry's non-secret echo.
+   */
+  const remove: express.RequestHandler = async (req, res) => {
+    const handle = deps.db();
+    if (!handle) { res.status(503).json({ error: "Server not initialized" }); return; }
+    const id = String(req.params.id ?? "");
+    try {
+      const fresh = deps.readConfig();
+      const plan = planSpaceDelete(req.body ?? null, id, fresh, countSpaceRows(handle, id), {
+        legacyKeysActive:
+          resolveConfidentialAgents(fresh).roster.length > 0 ||
+          resolveConfidentialPaths(fresh).patterns.length > 0,
+        markerKeyActive: resolveConfidentialMarkerKey(fresh) !== null,
+      });
+      if (plan.status !== 200 || !plan.patch || !plan.memories || !plan.removed) {
+        res.status(plan.status).json(plan.body);
+        return;
+      }
+      const memories = plan.memories;
+      const past = memories === "move" ? "moved" : "deleted";
+
+      let backupPath: string;
+      try {
+        backupPath = await takeSpaceOpsBackup(deps, "delete", handle, fresh);
+      } catch (err) {
+        console.error(`[hicortex] spaces: delete '${id}' — backup failed: ${errText(err)}`);
+        res.status(500).json({
+          error:
+            `Delete space '${id}': the pre-delete backup failed — nothing was changed (the space, its memories ` +
+            `and its config entry are untouched). Cause: ${errText(err)}`,
+        });
+        return;
+      }
+
+      let executed: { moved?: SpaceRowCounts; deleted?: SpaceDeleteCounts };
+      try {
+        if (memories === "move") {
+          // The move's response carries the counts only — the moved row ids
+          // stay server-side (they are the rename undo's input, not wire data).
+          const { memoryIds: _m, queueIds: _q, ...moved } = restampSpace(handle, id, "standard");
+          executed = { moved };
+        } else {
+          executed = { deleted: deleteSpaceRows(handle, id) };
+        }
+      } catch (err) {
+        console.error(`[hicortex] spaces: delete '${id}' — DB step failed: ${errText(err)}`);
+        res.status(500).json({
+          error:
+            `Delete space '${id}': the memories could not be ${past} — the transaction rolled back, nothing changed ` +
+            `and the space still exists. Cause: ${errText(err)}`,
+          backupPath,
+        });
+        return;
+      }
+
+      // 3. THEN the config entry — derived from a FRESH read, never from the
+      //    plan's: the backup + DB step above take time, and persisting the
+      //    plan's (older) map would silently overwrite any admin write that
+      //    landed in that window (persistConfigUpdates replaces the whole
+      //    `spaces` key). A concurrent delete that already removed the entry
+      //    makes this call idempotent — nothing written, live state applied.
+      //    A NULL read is neither: the file is unparseable/unreadable right
+      //    now, its state is unknown — nothing persisted, the running server
+      //    left exactly as it was, and the 500 says so (treating null as
+      //    "entry gone" would applyLive({}) and drop the daemon to zero
+      //    spaces while config.json still holds them).
+      const latest = deps.readConfig();
+      if (latest === null) {
+        const counts = executed.moved ?? executed.deleted!;
+        console.error(
+          `[hicortex] spaces: delete '${id}' — config.json could not be re-read after the DB commit ` +
+            `(${past}: ${counts.memories} memories, ${counts.queued} queued); nothing persisted, running server unchanged — backup ${backupPath}`
+        );
+        res.status(500).json({
+          error:
+            `Delete space '${id}': the memories were ${past} (${counts.memories} memories, ${counts.lessons} lessons, ${counts.queued} queued) ` +
+            `but config.json could not be read afterwards, so its state is unknown — the RUNNING server was NOT changed and still holds ` +
+            `the previous spaces; the config entry may or may not still exist. Check config.json (hicortex status), fix it if needed, ` +
+            `then retry the delete. Backup: ${backupPath}`,
+          backupPath,
+        });
+        return;
+      }
+      let merged: Record<string, unknown>;
+      if (hasSpaceEntry(latest, id)) {
+        try {
+          merged = deps.persist(spaceRemovalPatch(latest, id));
+        } catch (err) {
+          console.error(`[hicortex] spaces: delete '${id}' — config write failed after the DB commit: ${errText(err)}`);
+          res.status(500).json({
+            error:
+              `The memories were ${past} but the config entry for '${id}' could not be removed — the space still ` +
+              `exists; retry the delete. Cause: ${errText(err)}`,
+            backupPath,
+          });
+          return;
+        }
+      } else {
+        merged = latest;
+      }
+      if (!applyLive(res, merged, `delete '${id}'`)) return;
+
+      const counts = executed.moved ?? executed.deleted!;
+      res.status(200).json({ ok: true, id, memories, ...executed, backupPath, backupScope: SPACE_OPS_BACKUP_SCOPE_DELETE, removed: plan.removed });
+      console.log(
+        `[hicortex] spaces: deleted '${id}' (memories ${memories === "move" ? "moved to the shared pool" : "deleted"}: ` +
+          `${counts.memories} memories, ${counts.lessons} lessons, ${counts.queued} queued) — backup ${backupPath} — ` +
+          `applied live (persisted to config.json)`
+      );
+    } catch (err) {
+      logAndSendInternalError(res, "spaces/delete", err);
+    }
+  };
+
+  /**
+   * POST /spaces/:id/rename — the delete's ordering with the re-stamp as
+   * the DB step: backup → ONE transaction re-stamping both tables → THEN
+   * the config key renamed in place → live apply. DB-first keeps a config
+   * failure recoverable without data loss: after one the OLD id still exists
+   * (the entry and its settings are intact) and the rows sit under the new
+   * id, invisible until an entry claims it.
+   *
+   * A target id with STORED-BUT-UNCLAIMED rows (a retired id — the boot
+   * warning's "unknown space ids") is REFUSED before anything runs (409,
+   * planSpaceRename): the re-stamp would silently make the source's members
+   * the readers of rows from a space they were never in. `POST /spaces {id}`
+   * is the explicit re-claim path and reports the count in its response —
+   * and it is also the way out of a config-write failure above, since a
+   * re-run of the rename meets that same refusal (its target now holds
+   * rows, indistinguishable from a retired id's): create `to` (re-claims,
+   * with the count), then delete the now-empty source.
+   */
+  const rename: express.RequestHandler = async (req, res) => {
+    const handle = deps.db();
+    if (!handle) { res.status(503).json({ error: "Server not initialized" }); return; }
+    const id = String(req.params.id ?? "");
+    try {
+      const fresh = deps.readConfig();
+      // What the store holds under the TARGET (a malformed/blank `to` counts
+      // zeros — the planner's own 400 then answers first).
+      const target = countSpaceRows(handle, trimmedBodyField(req.body, "to") ?? "");
+      const plan = planSpaceRename(req.body ?? null, id, fresh, target);
+      if (plan.status !== 200 || !plan.patch || !plan.to) {
+        res.status(plan.status).json(plan.body);
+        return;
+      }
+      const to = plan.to;
+
+      let backupPath: string;
+      try {
+        backupPath = await takeSpaceOpsBackup(deps, "rename", handle, fresh);
+      } catch (err) {
+        console.error(`[hicortex] spaces: rename '${id}' → '${to}' — backup failed: ${errText(err)}`);
+        res.status(500).json({
+          error:
+            `Rename space '${id}' → '${to}': the pre-rename backup failed — nothing was changed (the space keeps its id, ` +
+            `its memories and its config entry). Cause: ${errText(err)}`,
+        });
+        return;
+      }
+
+      // 2a. Re-check the target RIGHT AFTER the backup, BEFORE the re-stamp.
+      //     A target CREATED during the backup would otherwise be re-stamped
+      //     onto and undone a moment later — a transient exposure of the rows
+      //     under the new entry's roster for the length of the undo. The same
+      //     discrimination the persist-time dispatch makes applies here: `to`
+      //     present with `from` GONE means a concurrent call already finished
+      //     this very rename (idempotent 200, nothing left to do); BOTH
+      //     present is the create case (409). A null read refuses (nothing has
+      //     changed yet). RESIDUAL WINDOW: a create landing between this read
+      //     and the persist-time read is still caught there — by the undo path
+      //     (unrestampSpace, 409).
+      const afterBackup = deps.readConfig();
+      if (afterBackup === null) {
+        console.error(
+          `[hicortex] spaces: rename '${id}' → '${to}' — config.json could not be re-read after the backup; ` +
+            `nothing re-stamped, running server unchanged — backup ${backupPath}`
+        );
+        res.status(500).json({
+          error:
+            `Rename space '${id}' → '${to}': config.json could not be re-read after the backup — nothing was re-stamped ` +
+            `and nothing changed; the RUNNING server was NOT changed and still holds the previous spaces. ` +
+            `Check config.json (hicortex status), fix it if needed, then retry. Backup: ${backupPath}`,
+          backupPath,
+        });
+        return;
+      }
+      const toAfterBackup = hasSpaceEntry(afterBackup, to);
+      if (toAfterBackup && !hasSpaceEntry(afterBackup, id)) {
+        // Already renamed by a concurrent call — the rows are under `to`.
+        if (!applyLive(res, afterBackup, `rename '${id}' → '${to}'`)) return;
+        console.log(
+          `[hicortex] spaces: rename '${id}' → '${to}' — already renamed by a concurrent call; nothing re-stamped, nothing persisted — backup ${backupPath}`
+        );
+        res.status(200).json({ ok: true, from: id, to, restamped: { memories: 0, queued: 0 }, backupPath, backupScope: SPACE_OPS_BACKUP_SCOPE_BASE });
+        return;
+      }
+      if (toAfterBackup) {
+        if (!applyLive(res, afterBackup, `rename '${id}' → '${to}'`)) return;
+        console.log(
+          `[hicortex] spaces: rename '${id}' → '${to}' refused before the re-stamp — '${to}' was created during the ` +
+            `backup; nothing re-stamped, nothing persisted — backup ${backupPath}`
+        );
+        res.status(409).json({
+          error:
+            `Space '${to}' was created while the rename was in progress — the rename was undone: 0 memory rows are back ` +
+            `under '${id}', nothing in config.json changed; retry with a free id`,
+          backupPath,
+          undone: { memories: 0, queued: 0 },
+        });
+        return;
+      }
+
+      let restamped: SpaceRestampResult;
+      try {
+        restamped = restampSpace(handle, id, to);
+      } catch (err) {
+        console.error(`[hicortex] spaces: rename '${id}' → '${to}' — DB step failed: ${errText(err)}`);
+        res.status(500).json({
+          error:
+            `Rename space '${id}' → '${to}': the re-stamp could not be applied — the transaction rolled back, nothing changed ` +
+            `and the space still has its id. Cause: ${errText(err)}`,
+          backupPath,
+        });
+        return;
+      }
+
+      // 3. THEN the config key — from a FRESH read (the delete's rule: the
+      //    plan's map is older than the backup + re-stamp). Four states:
+      //    BOTH present → the target was CREATED in the window: nothing is
+      //    persisted and the re-stamp is UNDONE by its exact ids (a rename
+      //    onto someone else's fresh entry would drop the source's members/
+      //    paths/llm and put the rows under a roster nobody chose); `from`
+      //    present → the rename is written; `from` gone and `to` present → a
+      //    concurrent call already renamed it, nothing written (idempotent);
+      //    both gone → the source vanished mid-rename: the rows already carry
+      //    `to` and no entry claims it — said plainly, with the backup path,
+      //    and no recovery invented. A NULL read is none of these: the file
+      //    is unparseable/unreadable right now — nothing persisted, the
+      //    running server left as it was (never dropped to zero spaces), the
+      //    500 says so.
+      const latest = deps.readConfig();
+      if (latest === null) {
+        console.error(
+          `[hicortex] spaces: rename '${id}' → '${to}' — config.json could not be re-read after the re-stamp ` +
+            `(${restamped.memories} memory rows, ${restamped.queued} queued rows under '${to}'); nothing persisted, running server unchanged — backup ${backupPath}`
+        );
+        res.status(500).json({
+          error:
+            `Rename space '${id}' → '${to}': ${restamped.memories} memory rows and ${restamped.queued} queued rows were re-stamped to '${to}' ` +
+            `but config.json could not be read afterwards, so its state is unknown — the RUNNING server was NOT changed and still holds the ` +
+            `previous spaces; the rows are invisible until an entry claims '${to}'. Check config.json (hicortex status), fix it if needed, then ` +
+            `finish by creating '${to}' explicitly (POST /spaces re-claims the rows and reports the count; copy '${id}''s members, paths and ` +
+            `privacy line, and any per-space model settings from config.json — the re-created entry is appended, so check its position if intake ` +
+            `precedence matters) and deleting '${id}', or by renaming the config key by hand. Backup: ${backupPath}`,
+          backupPath,
+        });
+        return;
+      }
+      const fromPresent = hasSpaceEntry(latest, id);
+      const toPresent = hasSpaceEntry(latest, to);
+      let merged: Record<string, unknown>;
+      if (fromPresent && toPresent) {
+        let undone: { memories: number; queued: number };
+        try {
+          undone = unrestampSpace(handle, id, to, restamped);
+        } catch (err) {
+          console.error(`[hicortex] spaces: rename '${id}' → '${to}' — UNDO failed: ${errText(err)}`);
+          res.status(500).json({
+            error:
+              `Space '${to}' was created while the rename was in progress and the rename could not be undone — ` +
+              `${restamped.memories} memory rows and ${restamped.queued} queued rows still carry '${to}' under a space nobody ` +
+              `chose; the config entries are untouched. Backup: ${backupPath}. Cause: ${errText(err)}`,
+            backupPath,
+          });
+          return;
+        }
+        if (!applyLive(res, latest, `rename '${id}' → '${to}'`)) return;
+        console.log(
+          `[hicortex] spaces: rename '${id}' → '${to}' UNDONE — '${to}' was created while the rename was in progress; ` +
+            `${undone.memories} of ${restamped.memories} memory row(s) and ${undone.queued} of ${restamped.queued} queued row(s) ` +
+            `put back under '${id}' (by id: ${restamped.memoryIds.length} memory / ${restamped.queueIds.length} queue) — ` +
+            `nothing persisted — backup ${backupPath}`
+        );
+        res.status(409).json({
+          error:
+            `Space '${to}' was created while the rename was in progress — the rename was undone: ` +
+            `${undone.memories} memory rows are back under '${id}', nothing in config.json changed; retry with a free id`,
+          backupPath,
+          undone: { memories: undone.memories, queued: undone.queued },
+        });
+        return;
+      }
+      if (fromPresent) {
+        try {
+          merged = deps.persist(spaceRenamePatch(latest, id, to));
+        } catch (err) {
+          console.error(`[hicortex] spaces: rename '${id}' → '${to}' — config write failed after the DB commit: ${errText(err)}`);
+          // The rows are under `to` with no entry claiming them (invisible
+          // until one does). A re-run of this rename is REFUSED — its target
+          // now holds rows, indistinguishable from a retired id's — so the
+          // honest way out is the explicit re-claim: create `to` (it reports
+          // the count), then delete the now-empty source.
+          res.status(500).json({
+            error:
+              `${restamped.memories} memory rows were re-stamped to '${to}' but the config entry could not be renamed — ` +
+              `space '${id}' still exists and the rows are invisible until an entry claims '${to}'. ` +
+              `A re-run of this rename is refused (its target now holds rows); finish by creating '${to}' explicitly ` +
+              `(POST /spaces — it re-claims the rows and reports the count; copy '${id}''s members, paths and privacy line, and any per-space model ` +
+              `settings from config.json — the re-created entry is appended, so check its position if intake precedence matters) and deleting '${id}', ` +
+              `or by renaming the config key by hand and restarting. Cause: ${errText(err)}`,
+            backupPath,
+          });
+          return;
+        }
+      } else if (toPresent) {
+        merged = latest;
+      } else {
+        console.error(
+          `[hicortex] spaces: rename '${id}' → '${to}' — the source entry vanished mid-rename ` +
+            `(${restamped.memories} memory rows re-stamped; no entry claims '${to}') — backup ${backupPath}`
+        );
+        if (!applyLive(res, latest, `rename '${id}' → '${to}'`)) return;
+        res.status(409).json({
+          error:
+            `Space '${id}' no longer exists — it was removed while the rename was in progress; ` +
+            `${restamped.memories} memory rows were re-stamped to '${to}' and no space entry claims that id.`,
+          backupPath,
+        });
+        return;
+      }
+      if (!applyLive(res, merged, `rename '${id}' → '${to}'`)) return;
+
+      res.status(200).json({ ok: true, from: id, to, restamped: { memories: restamped.memories, queued: restamped.queued }, backupPath, backupScope: SPACE_OPS_BACKUP_SCOPE_BASE });
+      console.log(
+        `[hicortex] spaces: renamed '${id}' → '${to}' (re-stamped ${restamped.memories} memories, ${restamped.lessons} lessons, ` +
+          `${restamped.queued} queued) — backup ${backupPath} — applied live (persisted to config.json)`
+      );
+    } catch (err) {
+      logAndSendInternalError(res, "spaces/rename", err);
+    }
+  };
+
+  /**
+   * POST /spaces/:id/archive | unarchive (#668) — ONE unit of work, the
+   * delete's ordering with the config write as its only durable step (the DB
+   * is never touched: an archive moves, deletes and re-stamps nothing — the
+   * flag alone makes the space inert everywhere, and unarchive removes it):
+   * (1) validation — the pure planner against a FRESH read; an
+   *       already-in-state request answers 200 idempotent HERE, with no
+   *       backup and no write;
+   * (2) backup FIRST — nothing else is attempted if it fails (500, the
+   *       space untouched);
+   * (3) ONLY THEN the config entry, derived from a SECOND fresh read (the
+   *       backup takes time, and persisting the plan's older map would
+   *       silently overwrite any admin write that landed in the window —
+   *       persistConfigUpdates replaces the whole `spaces` key). Re-validated
+   *       against THAT read: the entry gone → 404, nothing written; a
+   *       concurrent call of the same verb already won → 200 idempotent,
+   *       nothing written; — unarchive only — the cap filled meanwhile → 403,
+   *       nothing written. A NULL read is none of these: the file is
+   *       unparseable right now, its state unknown — nothing persisted, the
+   *       running server left as it was, the 500 says so;
+   * (4) live apply (computeSpacesLiveState: the archived space's client goes
+   *       null / comes back, the read gate and intake flip on the next read);
+   * (5) the 200 with the counts, the moving members, the backup path + scope.
+   * One factory for both verbs — they differ only in planner, word and log
+   * text, so the ordering cannot drift between them.
+   */
+  const toggleArchive = (verb: "archive" | "unarchive"): express.RequestHandler => async (req, res) => {
+    const handle = deps.db();
+    if (!handle) { res.status(503).json({ error: "Server not initialized" }); return; }
+    const id = String(req.params.id ?? "");
+    const cap = deps.limits ?? resolveSpacesLimit;
+    const past = verb === "archive" ? "archived" : "unarchived";
+    const Title = verb === "archive" ? "Archive" : "Unarchive";
+    const plan = (cfg: Record<string, unknown> | null): SpaceArchivePlan =>
+      verb === "archive"
+        ? planSpaceArchive(req.body ?? null, id, cfg, countSpaceRows(handle, id))
+        : planSpaceUnarchive(
+            req.body ?? null,
+            id,
+            cfg,
+            countSpaceRows(handle, id),
+            cap(activeSpaces(resolveSpaces(cfg).spaces).length),
+          );
+    try {
+      const fresh = deps.readConfig();
+      const first = plan(fresh);
+      if (first.status !== 200 || !first.patch) {
+        res.status(first.status).json(first.body);
+        return;
+      }
+
+      let backupPath: string;
+      try {
+        backupPath = await takeSpaceOpsBackup(deps, verb, handle, fresh);
+      } catch (err) {
+        console.error(`[hicortex] spaces: ${verb} '${id}' — backup failed: ${errText(err)}`);
+        res.status(500).json({
+          error:
+            `${Title} space '${id}': the pre-${verb} backup failed — nothing was changed (the space's entry, its ` +
+            `memories and its state are untouched). Cause: ${errText(err)}`,
+        });
+        return;
+      }
+
+      const latest = deps.readConfig();
+      if (latest === null) {
+        console.error(
+          `[hicortex] spaces: ${verb} '${id}' — config.json could not be re-read after the backup; ` +
+            `nothing persisted, running server unchanged — backup ${backupPath}`
+        );
+        res.status(500).json({
+          error:
+            `${Title} space '${id}': config.json could not be re-read after the backup — nothing was changed ` +
+            `and the RUNNING server was NOT changed. Check config.json (hicortex status), fix it if needed, ` +
+            `then retry. Backup: ${backupPath}`,
+          backupPath,
+        });
+        return;
+      }
+      const now = plan(latest);
+      if (!now.patch) {
+        // 200 idempotent (the state changed under us — a concurrent call won)
+        // or a refusal that only the second read could see (404 / the cap).
+        if (now.status === 200) {
+          if (!applyLive(res, latest, `${verb} '${id}'`)) return;
+          console.log(
+            `[hicortex] spaces: ${verb} '${id}' — the space was already ${verb === "archive" ? "archived" : "active"} ` +
+              `by persist time (a concurrent call won); nothing persisted — backup ${backupPath}`
+          );
+        } else {
+          console.log(
+            `[hicortex] spaces: ${verb} '${id}' refused at persist time (${now.status}: the state changed during the backup) — nothing written — backup ${backupPath}`
+          );
+        }
+        res.status(now.status).json({ ...now.body, backupPath, backupScope: SPACE_OPS_BACKUP_SCOPE_ARCHIVE });
+        return;
+      }
+      let merged: Record<string, unknown>;
+      try {
+        merged = deps.persist(now.patch);
+      } catch (err) {
+        console.error(`[hicortex] spaces: ${verb} '${id}' — config write failed: ${errText(err)}`);
+        res.status(500).json({
+          error:
+            `${Title} space '${id}': the change could not be written to config.json and was NOT applied live — ` +
+            `the server keeps running with the previous spaces. Cause: ${errText(err)}`,
+          backupPath,
+        });
+        return;
+      }
+      if (!applyLive(res, merged, `${verb} '${id}'`)) return;
+
+      const counts = countSpaceRows(handle, id);
+      res.status(200).json({
+        ...now.body,
+        memories: counts.memories,
+        lessons: counts.lessons,
+        queued: counts.queued,
+        backupPath,
+        backupScope: SPACE_OPS_BACKUP_SCOPE_ARCHIVE,
+      });
+      const members = (now.members ?? []).join(", ");
+      console.log(
+        `[hicortex] spaces: ${past} '${id}' (` +
+          (verb === "archive"
+            ? `frozen: ${counts.memories} memories, ${counts.lessons} lessons, ${counts.queued} queued stay exactly as they are, ` +
+              `invisible to every agent until unarchive; ${(now.members ?? []).length} member(s) move to the shared pool: ${members || "none"}`
+            : `restored: ${counts.memories} memories, ${counts.lessons} lessons, ${counts.queued} queued visible again, consolidation resumes; ` +
+              `members back in the space: ${members || "none"}`) +
+          `) — backup ${backupPath} — applied live (persisted to config.json)`
+      );
+    } catch (err) {
+      logAndSendInternalError(res, `spaces/${verb}`, err);
+    }
+  };
+
+  return {
+    create,
+    patch,
+    remove,
+    rename,
+    archive: toggleArchive("archive"),
+    unarchive: toggleArchive("unarchive"),
+  };
+}
+
 export async function startServer(options: {
   port?: number;
   host?: string;
   dbPath?: string;
   licenseKey?: string;
 } = {}): Promise<void> {
-  const port = options.port ?? 8787;
-  const host = options.host ?? "0.0.0.0";
+  const port = options.port ?? DEFAULT_SERVER_PORT;
+  const host = options.host ?? DEFAULT_BIND_HOST;
 
   // ---------------------------------------------------------------------------
   // Hosted-mode boot gate (#110 §1-§2, #271 — Phase 0B).
@@ -1192,9 +2046,11 @@ export async function startServer(options: {
   });
 
   // #642 spaces: resolve the config map (plus the legacy confidential
-  // materialization) at the SAME boot seam (restart to apply). Dropped
-  // entries and warnings print ONCE here — the resolveIdentityAgents
-  // pattern (a typo must surface, never silently match nothing). Zero-config
+  // materialization) at the SAME boot seam (a hand edit of config.json needs
+  // a restart to land here; the #662 admin write routes below re-resolve
+  // live). Dropped entries and warnings print ONCE here — the
+  // resolveIdentityAgents pattern (a typo must surface, never silently match
+  // nothing). Zero-config
   // installs print NOTHING new (the AC-1 byte-identical boot), and a
   // pure-legacy install's materialized confidential space is already
   // announced by the "Confidential circle:" line above — so the status line
@@ -1302,7 +2158,7 @@ export async function startServer(options: {
   // bind — let any web page the user visits read/mutate the memory store via
   // fetch() to localhost with no token (the browser connects from 127.0.0.1, so
   // the bypass grants access, and the reflected Allow-Origin let the page read the
-  // response). The bundled UIs (/viz, /context/ui) are same-origin and need no CORS
+  // response). The bundled UIs (/viz, /dashboard) are same-origin and need no CORS
   // headers at all; cross-origin access is opt-in per the hosted plan (#110 §2).
   // Must run before auth so allowlisted preflight OPTIONS get their headers.
   const corsAllowedOrigins = Array.isArray(savedConfig?.corsAllowedOrigins)
@@ -1460,14 +2316,22 @@ export async function startServer(options: {
       return;
     }
     let explicitMark: ExplicitMarkInput | undefined;
+    // #671: the mark path is a write on an EXISTING memory — the caller's
+    // visible set resolves BEFORE the target check, so a missing and a
+    // hidden target record identically and answer identically (the exact
+    // unknown-target answer). Resolved only when a mark is present: a
+    // mark-less ingest stays sighting-free. The set is REQUIRED by the mark
+    // functions — these two surfaces are their only production callers.
+    let markVisibleSpaces: ReadonlySet<string> | undefined;
     const rawMarkValue = corrects !== undefined ? corrects : supersedes;
     if (rawMarkValue !== undefined) {
       if (typeof rawMarkValue !== "string" || !rawMarkValue) {
         res.status(400).json({ error: `'${corrects !== undefined ? "corrects" : "supersedes"}' must be a memory id (8-char prefix or full UUID)` });
         return;
       }
+      markVisibleSpaces = requesterVisibleSpaces(req.query.agent);
       explicitMark = { kind: corrects !== undefined ? "corrects" : "supersedes", target: rawMarkValue };
-      const check = checkExplicitMarkTarget(db, explicitMark);
+      const check = checkExplicitMarkTarget(db, explicitMark, archivedSpacesNow(), markVisibleSpaces);
       if (!check.ok) {
         res.status(check.httpStatus).json({ error: check.error });
         return;
@@ -1508,7 +2372,8 @@ export async function startServer(options: {
         ),
         createdAt: session_date ? new Date(session_date).toISOString() : undefined,
       });
-      if (explicitMark) applyExplicitMark(db, id, explicitMark);
+      // Both are set together in the mark branch above (TS narrows the set).
+      if (explicitMark && markVisibleSpaces) applyExplicitMark(db, id, explicitMark, archivedSpacesNow(), markVisibleSpaces);
       res.status(201).json({
         id,
         message: "Memory ingested",
@@ -1705,6 +2570,19 @@ export async function startServer(options: {
         handleIdentityGet(identityDir, identityClients, req.query as Record<string, unknown>, identityAgents),
         memoryInstructionsEnabled,
       );
+      // #653 roster-aware scope: the BARE (global) response carries the
+      // observed-agents roster (#643 store — ids only, sanitized at intake)
+      // so the editors can offer agent scopes beyond the override dirs.
+      // Fail-soft by design: the store is advisory metadata, so a store error
+      // OMITS the field rather than failing the identity read. /identity ONLY
+      // — the /context backcompat alias below stays byte-stable for old
+      // callers; consumers union this with the `agents` override map.
+      const query = req.query as Record<string, unknown>;
+      if (r.status === 200 && !("agent" in query) && db && r.body && typeof r.body === "object") {
+        try {
+          (r.body as Record<string, unknown>).observed_agents = listObservedAgents(db).map((row) => row.agent);
+        } catch { /* advisory read — omit the field, keep the identity response */ }
+      }
       res.status(r.status).json(r.body);
     } catch (err) {
       logAndSendInternalError(res, "identity", err);
@@ -1838,39 +2716,37 @@ export async function startServer(options: {
   });
 
   // GET /spaces + PUT /spaces/assign + PUT /spaces/unassign — the #642 AC-10
-  // admin API behind the dashboard's space management (and, next slice, the
-  // CLI). GET assembles the resolved spaces, per-space memory/queue counts
-  // (SQL GROUP BY folded through spaceOf — NULL/''/'standard' count under
-  // 'standard', which is never listed), the observed unassigned agents
-  // (first-prompt discovery, AC-11), and whether each space's work has a
-  // model (the EFFECTIVE client: boot spaceClients, or the confidential
-  // fields for the reserved id). The PUTs run the pure handlers
+  // admin API behind the dashboard's space management (and the CLI). The
+  // #662 management verbs (POST create, PATCH edit, DELETE, POST …/rename)
+  // and the #668 archive/unarchive pair mount just below through
+  // createSpacesAdminRoutes — one API, every write
+  // live. GET assembles the resolved spaces, per-space memory/lesson/queue
+  // counts (spaceRowCounts — the same assembly fleet.spaces uses; NULL/''/
+  // 'standard' count under 'standard', which is never listed), the observed unassigned agents
+  // (first-prompt discovery, AC-11), whether each space's work has a model
+  // (the EFFECTIVE client: boot spaceClients, or the confidential fields for
+  // the reserved id), and the edition limit. The PUTs run the pure handlers
   // (spaces-api.ts) against a FRESH config read, persist ONLY the `spaces`
   // key through persistConfigUpdates, then LIVE RE-RESOLVE — resolveSpaces
   // over the merged config reassigns resolvedSpaces/spaceById, so the read
   // gate flips on the NEXT request, no restart (the marker-key live-assign
   // precedent; boot and these routes are the only writers). The per-space
-  // LLM maps (spaceClients/spaceConfigs) are NOT re-resolved: these routes
-  // edit members lists only, and a space's llm config comes from the
+  // LLM maps (spaceClients/spaceConfigs) are NOT re-resolved by THESE two:
+  // they edit members lists only, and a space's llm config comes from the
   // entry's llm* fields or llmConfidential*, neither of which they write.
-  // Server-mode only by construction — the routes exist only on this daemon.
-  // Bearer-only: the standard auth middleware above, no exemption (writable
-  // by any token holder — inherent to the single-token model, #642).
+  // (The #662 factory's applyLive does rebuild them — it changes the SET of
+  // spaces.) Server-mode only by construction — the routes exist only on
+  // this daemon. Bearer-only: the standard auth middleware above, no
+  // exemption (writable by any token holder — inherent to the single-token
+  // model, #642).
   app.get("/spaces", (_req, res) => {
     if (!db) { res.status(503).json({ error: "Server not initialized" }); return; }
     try {
-      const countsFor = (table: string): Record<string, number> => {
-        const out: Record<string, number> = {};
-        for (const row of db!
-          .prepare(`SELECT privacy, COUNT(*) AS c FROM ${table} GROUP BY privacy`)
-          .all() as Array<{ privacy: string | null; c: number }>) {
-          const key = spaceOf(row.privacy);
-          out[key] = (out[key] ?? 0) + row.c;
-        }
-        return out;
-      };
       const llmConfigured = new Set<string>();
       for (const s of resolvedSpaces) {
+        // #668: an ARCHIVED space's work does not run (its client is null by
+        // design, its drain items hold) — "configured" means the work runs.
+        if (isArchivedSpace(s)) continue;
         if (s.id === "confidential") {
           if (confidentialLlm) llmConfigured.add(s.id);
         } else if (spaceClients.get(s.id)) {
@@ -1879,9 +2755,13 @@ export async function startServer(options: {
       }
       const r = handleSpacesGet({
         spaces: resolvedSpaces,
-        counts: { memory: countsFor("memories"), queued: countsFor("distill_queue") },
+        // The same count assembly fleet.spaces uses (spaceRowCounts) — one
+        // answer for what a space holds, incl. its lessons subset.
+        counts: spaceRowCounts(db),
         observed: listObservedAgents(db),
         llmConfigured,
+        // #668: the ACTIVE count — archived spaces do not count against the cap.
+        limits: resolveSpacesLimit(activeSpaces(resolvedSpaces).length),
       });
       res.status(r.status).json(r.body);
     } catch (err) {
@@ -1915,6 +2795,41 @@ export async function startServer(options: {
   };
   app.put("/spaces/assign", spacesWriteHandler("assign"));
   app.put("/spaces/unassign", spacesWriteHandler("unassign"));
+
+  // #662: the create / edit / delete / rename-id routes — the daemon mounts
+  // the exported factory below with its real seams; tests import the SAME
+  // factory and inject through the same parameters (no mirrored glue).
+  const spacesAdmin = createSpacesAdminRoutes({
+    stateDir,
+    db: () => db,
+    readConfig: () => readConfigFile(stateDir),
+    persist: (patch) => persistConfigUpdates(pathJoin(stateDir, "config.json"), patch),
+    limits: resolveSpacesLimit,
+    // LIVE RE-RESOLVE + the per-space LLM maps: these verbs change the SET
+    // of spaces (a created space needs a client, a deleted/renamed one must
+    // leave the maps), so unlike assign/unassign they rebuild them —
+    // object construction only, no I/O. SURVIVING spaces whose effective
+    // config did not change keep their client object (carrySpaceLlmClients):
+    // a recreated client would reset its breaker / single-flight state on an
+    // unrelated create. TWO-PHASE: phase 1 computes the whole state
+    // (computeSpacesLiveState), phase 2 assigns all four module vars — only
+    // after the whole computation succeeded, so a throw can never leave the
+    // spaces ahead of the clients.
+    applyLive: (merged) => {
+      const next = computeSpacesLiveState(merged, spaceClients, spaceConfigs, confidentialBuilt);
+      resolvedSpaces = next.spaces;
+      spaceById = next.byId;
+      spaceClients = next.clients;
+      spaceConfigs = next.configs;
+    },
+  });
+  app.post("/spaces", spacesAdmin.create);
+  app.patch("/spaces/:id", spacesAdmin.patch);
+  app.delete("/spaces/:id", spacesAdmin.remove);
+  app.post("/spaces/:id/rename", spacesAdmin.rename);
+  // #668: archive / unarchive — the third outcome beside move and delete.
+  app.post("/spaces/:id/archive", spacesAdmin.archive);
+  app.post("/spaces/:id/unarchive", spacesAdmin.unarchive);
 
   // REST /distill — canonical capture endpoint (0.9.0+).
   // Every machine (including the server itself) POSTs denoised session text here.
@@ -2423,20 +3338,46 @@ export async function startServer(options: {
       return;
     }
 
+    // #671: the seam resolves BEFORE the id — requesterVisibleSpaces records
+    // the agent sighting, so a missing and a hidden id must record
+    // identically (the probe must not leave a trace exactly when the probed
+    // id exists; the /memory route's seam-first order).
+    const visible = requesterVisibleSpaces(req.query.agent);
     const fullId = resolveMemoryId(db, id);
     if (!fullId) {
       res.status(404).json({ error: `Memory not found: ${id}` });
       return;
     }
 
+    // #671: a memory the caller may not see IS a memory that does not exist
+    // — the space check rides the same seam the read routes use (`?agent=`)
+    // and answers the EXACT 404 an unknown id gets, BEFORE the
+    // absorbed/archived refusals: no id prefix, no space name, no 409
+    // distinguishes a hidden row from a missing one. The one helper
+    // (hiddenMemoryRefusal) owns the contract — the sentence is this route's
+    // own unknown-id text, never composed here.
+    const target = storage.getMemory(db, fullId);
+    const hidden = hiddenMemoryRefusal(target?.privacy ?? "standard", visible, `Memory not found: ${id}`);
+    if (hidden) {
+      res.status(404).json({ error: hidden });
+      return;
+    }
+
     // #384: an absorbed memory is invisible evidence — updating its content
     // would re-embed and resurrect a row the store deliberately folded into a
     // corrected target. Roll back the absorbing rewrite first.
-    const target = storage.getMemory(db, fullId);
     if (target?.status === "absorbed") {
       res.status(409).json({
         error: `Memory ${fullId.slice(0, 8)} is absorbed (folded into a corrected memory) — roll back the absorbing rewrite first (hicortex history --rollback)`,
       });
+      return;
+    }
+
+    // #668: a row in an ARCHIVED space is frozen — refuse beside the absorbed
+    // guard, before any write (same posture, same 409, the space named).
+    const archivedReason = archivedSpaceRefusal(target?.privacy, archivedSpacesNow());
+    if (archivedReason) {
+      res.status(409).json({ error: `Memory ${fullId.slice(0, 8)}: ${archivedReason}` });
       return;
     }
 
@@ -2503,17 +3444,34 @@ export async function startServer(options: {
       return;
     }
 
+    // #671: the /update space check, with the seam resolved BEFORE the id
+    // (a missing and a hidden id record identically). The one helper owns
+    // the contract — the sentence is this route's own unknown-id text.
+    const visible = requesterVisibleSpaces(req.query.agent);
     const fullId = resolveMemoryId(db, id);
     if (!fullId) {
       res.status(404).json({ error: "Memory not found" });
       return;
     }
+    const target = storage.getMemory(db, fullId);
+    const hidden = hiddenMemoryRefusal(target?.privacy ?? "standard", visible, "Memory not found");
+    if (hidden) {
+      res.status(404).json({ error: hidden });
+      return;
+    }
 
     // Same absorbed guard as /update: corroborating an invisible row would
     // strengthen evidence the store deliberately folded into another memory.
-    const target = storage.getMemory(db, fullId);
     if (target?.status === "absorbed") {
       res.status(409).json({ error: "Memory is absorbed — invisible evidence cannot be corroborated" });
+      return;
+    }
+
+    // #668: a row in an ARCHIVED space is frozen — an enrich writes
+    // corroboration_count + base_strength; refuse beside the absorbed guard.
+    const archivedReason = archivedSpaceRefusal(target?.privacy, archivedSpacesNow());
+    if (archivedReason) {
+      res.status(409).json({ error: `Memory ${fullId.slice(0, 8)}: ${archivedReason}` });
       return;
     }
 
@@ -2542,9 +3500,30 @@ export async function startServer(options: {
       return;
     }
 
+    // #671: the seam resolves BEFORE the id (a missing and a hidden id
+    // record identically), and the one helper owns the not-found contract —
+    // the sentence is this route's own unknown-id text, before the archived
+    // refusal below.
+    const visible = requesterVisibleSpaces(req.query.agent);
     const fullId = resolveMemoryId(db, id);
     if (!fullId) {
       res.status(404).json({ error: `Memory not found: ${id}` });
+      return;
+    }
+    const memory = storage.getMemory(db, fullId);
+    const hidden = hiddenMemoryRefusal(memory?.privacy ?? "standard", visible, `Memory not found: ${id}`);
+    if (hidden) {
+      res.status(404).json({ error: hidden });
+      return;
+    }
+
+    // #668: a row in an ARCHIVED space is frozen — a delete would destroy
+    // what archive promised to keep. Refuse before the delete (the #384
+    // absorbed posture; /delete had no absorbed guard, so this is its first
+    // pre-write refusal — 409, the space named).
+    const archivedReason = archivedSpaceRefusal(memory?.privacy, archivedSpacesNow());
+    if (archivedReason) {
+      res.status(409).json({ error: `Memory ${fullId.slice(0, 8)}: ${archivedReason}` });
       return;
     }
 
@@ -2726,26 +3705,15 @@ export async function startServer(options: {
   // lives in createAuthMiddleware next to the /viz one.
   app.get("/viz/vendor/:file", vizVendorHandler());
 
-  // GET /identity/ui — standing-identity editor page (0.12, spec 2026-07-12 §5;
-  // renamed from /context/ui in 0.18 #264).
-  //
-  // The PRIMARY edit surface for the identity layer. Self-contained HTML (inline
-  // CSS/JS, zero external requests) served from assets/identity.html; builds one
-  // tab per section from GET /identity and saves via PUT /identity. The page
-  // SHELL is public (exempted in createAuthMiddleware, like /viz — it carries
-  // no data); the GET/PUT /identity data calls stay bearer-only (localhost
-  // bypass). The page collects the token client-side: ?token= URL param
-  // (stripped on load) or an in-page prompt on 401, persisted in localStorage.
-  // #264 backcompat: /context/ui remains mounted below as an alias.
-  app.get("/identity/ui", identityUiHandler());
-  app.get("/context/ui", identityUiHandler());
-
-  // GET /dashboard — view-only memory analytics page (#224).
+  // GET /dashboard — view-only analytics + Customization drawer page (#224;
+  // the identity layer's editor surface moved in here in #653, and the
+  // standalone /identity/ui page was removed in #659 — the drawer is the only
+  // editor; GET/PUT /identity below stay the data contract).
   //
   // Self-contained HTML (inline CSS/JS, hand-rolled inline SVG charts, zero
   // external requests) served from assets/dashboard.html. Fetches
   // /dashboard/data from its own origin. The page SHELL is public (exempted
-  // in createAuthMiddleware, like /viz and /context/ui — it carries no data);
+  // in createAuthMiddleware, like /viz — it carries no data);
   // the /dashboard/data fetch is bearer-only (localhost bypass). The page
   // collects the token client-side: ?token= URL param (stripped on load) or an
   // in-page prompt on 401, persisted in localStorage.
@@ -2850,7 +3818,7 @@ export async function startServer(options: {
 
   // GET /account — account identity for the console nav (name/org/plan from
   // config). The LIGHTWEIGHT twin of the account block inside /dashboard/data:
-  // the /viz and /identity/ui pages need only this, not the metric payload;
+  // the /viz and /dashboard pages need only this, not the metric payload;
   // also the natural whoami for the future OAuth session (#292). Bearer-only
   // (standard auth middleware, no shell exemption — it carries data); localhost
   // bypass applies. Handler lives in src/dashboard.ts next to its twin.
@@ -2953,13 +3921,13 @@ export async function startServer(options: {
   // Fire-and-forget AFTER listen: never blocks boot, never fatal (a failed
   // warm-up just logs once; the next real embed lazy-loads as before).
   //
-  // HOSTED MEMORY IMPLICATION (accepted, #329 CR finding 3): this makes the
-  // embedding model (~150-300MB resident) load in EVERY tenant container from
-  // boot, idle tenants included — previously an idle tenant never loaded it.
-  // Accepted for the current single-tenant-VPS sizing: containers run under
-  // 2g caps, and any ACTIVE tenant loaded the model on first use anyway. If
-  // tenant density grows, revisit (e.g. warm on first authenticated request
-  // instead of boot). Capacity math: hosted/README.md (TENANT_MEMORY_LIMIT).
+  // DEPLOYMENT MEMORY IMPLICATION (accepted, #329 CR finding 3): this makes
+  // the embedding model (~150-300MB resident) load in EVERY server process
+  // from boot, idle ones included — previously an idle process never loaded
+  // it. Accepted at current sizing: processes run under memory caps, and any
+  // ACTIVE process loaded the model on first use anyway. If instance density
+  // per host grows, revisit (e.g. warm on first authenticated request
+  // instead of boot).
   warmEmbedder(embed);
 }
 

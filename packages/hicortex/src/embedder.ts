@@ -131,9 +131,9 @@ export async function embedBatch(texts: string[]): Promise<Float32Array[]> {
  *
  * MEMORY NOTE (accepted trade-off, #329 CR finding 3): warming at boot makes
  * the model (~150-300MB resident) load in every server process from startup —
- * including idle hosted tenant containers, which previously never loaded it.
- * Accepted at current hosted sizing (2g per-tenant caps; active tenants load
- * it on first use anyway). See the warm-site comment in mcp-server.ts.
+ * idle ones included, which previously never loaded it. Accepted at current
+ * sizing (processes run under memory caps; active processes load it on first
+ * use anyway). See the warm-site comment in mcp-server.ts.
  */
 export function warmEmbedder(
   embedFn: (text: string) => Promise<Float32Array> = embed

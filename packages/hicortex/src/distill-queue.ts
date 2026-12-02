@@ -351,6 +351,14 @@ export interface DrainOptions {
    * operator re-stamps it (backfill-spaces).
    */
   knownSpaces?: ReadonlySet<string>;
+  /**
+   * #668: the ARCHIVED space ids (archivedSpaceIds over the nightly's resolved
+   * list). An item stamped with one is HELD BEFORE any client check — so it
+   * covers the separate confidential client branch too — via the
+   * `archived_space` hold: the row stays queued, counted in held_spaces, and
+   * is distilled on unarchive. Absent/empty = every pre-#668 caller.
+   */
+  archivedSpaces?: ReadonlySet<string>;
 }
 
 export interface DrainReport {
@@ -553,14 +561,17 @@ export async function drainDistillQueue(
   // report's held_spaces.
   const heldSpaces: Record<string, number> = {};
   const warnedHeldSpaces = new Set<string>();
-  const holdSpaceItem = (space: string, reason: "no_model" | "unclaimed_space"): void => {
+  const holdSpaceItem = (space: string, reason: "no_model" | "unclaimed_space" | "archived_space"): void => {
     heldSpaces[space] = (heldSpaces[space] ?? 0) + 1;
     report.held_spaces = heldSpaces;
     if (warnedHeldSpaces.has(space)) return;
     warnedHeldSpaces.add(space);
     console.warn(
       `[hicortex] drain: item(s) stamped '${space}' HELD — ` +
-        (reason === "no_model"
+        (reason === "archived_space"
+          ? `that space is ARCHIVED (#668): its items wait in the queue until it is unarchived, ` +
+            `and are never distilled on any model in the meantime`
+          : reason === "no_model"
           ? `no model configured for that space (spaces.${space}.llmBaseUrl + llmApiKey, ` +
             `or the llmConfidential* endpoint)`
           : `no configured space claims that id (retired?) — re-add it to the spaces ` +
@@ -626,7 +637,17 @@ export async function drainDistillQueue(
       // (skip-and-continue — the row stays queued, standard items drain on,
       // held counts reported). Standard items use the main client as before.
       // There is no fallback to `llm` on any path.
+      //
+      // #668: an ARCHIVED space's item holds FIRST — before either client
+      // branch, so it covers the separate confidential client too (a marked
+      // delivery into an archived confidential space is the carve-out that
+      // still stamps it; it waits here until unarchive). Even a configured
+      // client for the space does not unlock it: the space is frozen.
       const itemSpace = spaceOf(item.privacy);
+      if (itemSpace !== "standard" && opts.archivedSpaces?.has(itemSpace)) {
+        holdSpaceItem(itemSpace, "archived_space");
+        continue;
+      }
       if (itemSpace === "confidential") {
         if (!opts.confidentialLlm || !opts.confidentialLlmConfig) {
           report.held_confidential = (report.held_confidential ?? 0) + 1;

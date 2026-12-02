@@ -231,6 +231,12 @@ export interface DeterministicMergeZoneReport {
   deadline_deferred?: number;
   /** Clusters whose merge transaction failed (rolled back; retried next run). */
   failed: number;
+  /**
+   * #668: clusters set aside because ANY member sits in an ARCHIVED space —
+   * refused whole, nothing merged. Optional: present only when the zone ran
+   * with an archived set and refused something (pre-#668 reports predate it).
+   */
+  archived_skipped?: number;
   /** Apply only: the capture lock was busy — zero merges, fail-soft. */
   lock_busy?: boolean;
   /** Apply only: the pre-merge backup failed — zero merges, fail-soft. */

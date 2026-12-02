@@ -8,7 +8,7 @@ import type Database from "better-sqlite3";
 import type { Memory, ConsolidationReport, ModuleIndex, ModuleDomain, ResolutionBandStat } from "./types.js";
 import type { LlmClient, LlmConfig } from "./llm.js";
 import { clientForPool, type LlmPair } from "./classification.js";
-import { spaceOf, type SpaceDef } from "./spaces.js";
+import { spaceOf, archivedSpaceIds, type SpaceDef } from "./spaces.js";
 import type { EmbedFn } from "./retrieval.js";
 import { effectiveStrength, l2ToCosine, findDemotedIds } from "./retrieval.js";
 import * as storage from "./storage.js";
@@ -1054,6 +1054,10 @@ async function stageContentDomains(
    *  per-row selection is spaceOf(row.privacy), one row's content to one
    *  client; a space without a client HOLDS its rows. */
   spaceClients?: Map<string, LlmClient | null>,
+  /** #668: archived space ids — their rows are out of ALL four sites below
+   *  (classification SELECT, prototype members, tag weights, derived
+   *  primaries), so tags/weights/primary stay frozen. */
+  archivedSpaces?: ReadonlySet<string>,
 ): Promise<{
   curated: boolean;
   domains: number;
@@ -1079,16 +1083,23 @@ async function stageContentDomains(
   // loser re-enters this scope nightly (one classify call + a halving on
   // evidence no recall can ever see). Conjoined OUTSIDE the parenthesized OR
   // group so SQL precedence cannot let an OR arm absorb it.
+  // #668: archived-space rows are excluded the same way (frozen — never
+  // classified, never halved; NULL-safe stamp normalization as spaceOf).
   const placeholders = domains.map(() => "?").join(", ");
+  const archivedIds = archivedSpaces && archivedSpaces.size > 0 ? [...archivedSpaces] : [];
+  const archivedSql =
+    archivedIds.length > 0
+      ? ` AND COALESCE(NULLIF(privacy, ''), 'standard') NOT IN (${archivedIds.map(() => "?").join(", ")})`
+      : "";
   const rows = db
     .prepare(
       `SELECT id, content, project, privacy FROM memories
-       WHERE COALESCE(status, '') != 'absorbed'
+       WHERE COALESCE(status, '') != 'absorbed'${archivedSql}
          AND (domain IS NULL
               OR domain NOT IN (${placeholders})
               OR id NOT IN (SELECT DISTINCT memory_id FROM memory_tags))`,
     )
-    .all(...domains.map((d) => d.name)) as Array<{
+    .all(...archivedIds, ...domains.map((d) => d.name)) as Array<{
       id: string;
       content: string;
       project: string | null;
@@ -1115,7 +1126,7 @@ async function stageContentDomains(
     // Prototypes at run start — newly classified memories get their weights
     // from the CURRENT prototypes (the post-classification recompute below
     // refreshes everything from the updated tag sets anyway).
-    const { prototypes: startPrototypes } = await computeDomainPrototypes(db, domains, getEmbedFn);
+    const { prototypes: startPrototypes } = await computeDomainPrototypes(db, domains, getEmbedFn, archivedSpaces);
 
     for (const row of rows) {
       // #405: the run deadline bounds the classification row loop (a large
@@ -1178,10 +1189,12 @@ async function stageContentDomains(
   // derived primaries must follow (spec: "recomputed for ALL memory_tags rows
   // each nightly"). Order: prototypes (from the post-classification tag sets)
   // → all weights → derived primaries → moduleIndex counts from the refreshed
-  // primaries. No LLM calls — embeddings only.
-  const { prototypes, stats } = await computeDomainPrototypes(db, domains, getEmbedFn);
-  const { updated: weightsRecomputed } = recomputeAllTagWeights(db, prototypes);
-  const { updated: primariesUpdated } = refreshPrimaries(db, domains);
+  // primaries. No LLM calls — embeddings only. #668: archived rows are out of
+  // all three (the seam on each function), so their weights and primary stay
+  // exactly as they were.
+  const { prototypes, stats } = await computeDomainPrototypes(db, domains, getEmbedFn, archivedSpaces);
+  const { updated: weightsRecomputed } = recomputeAllTagWeights(db, prototypes, archivedSpaces);
+  const { updated: primariesUpdated } = refreshPrimaries(db, domains, archivedSpaces);
   const seeded = stats.filter((s) => s.seeded).length;
 
   const { domains: domainCount } = rebuildContentModuleIndex(db, domains, stateDir);
@@ -1664,14 +1677,16 @@ export function classifyRelationship(
  */
 export function stageDecayPrune(
   db: Database.Database,
-  dryRun: boolean
+  dryRun: boolean,
+  /** #668: archived space ids — their rows are never prune candidates. */
+  archivedSpaces?: ReadonlySet<string>,
 ): { candidates: number; pruned: number; failed: number } {
   const now = new Date();
   const cutoff = new Date(
     now.getTime() - CONSOLIDATE_PRUNE_MIN_AGE_DAYS * 24 * 60 * 60 * 1000
   );
 
-  const oldUnaccessed = storage.getPruneCandidates(db, cutoff.toISOString());
+  const oldUnaccessed = storage.getPruneCandidates(db, cutoff.toISOString(), archivedSpaces);
 
   let candidates = 0;
   let pruned = 0;
@@ -1748,18 +1763,27 @@ export function applyStrengthPromotion(baseStrength: number): number {
 export function stagePromotion(
   db: Database.Database,
   dryRun: boolean,
+  /** #668: archived space ids — their rows are excluded outright (an unpaid
+   *  access delta stays unpaid, and the baseline does NOT advance, until
+   *  unarchive — nothing about a frozen row moves). */
+  archivedSpaces?: ReadonlySet<string>,
 ): { promoted: number; demoted_skipped: number } {
   // Candidates: rows with at least one use since their stored baseline.
   // COALESCE treats a NULL baseline as 0 — dup-over-loss: an unknown baseline
   // promotes once, a held one never forgets a use.
+  const archivedIds = archivedSpaces && archivedSpaces.size > 0 ? [...archivedSpaces] : [];
+  const archivedSql =
+    archivedIds.length > 0
+      ? ` AND COALESCE(NULLIF(privacy, ''), 'standard') NOT IN (${archivedIds.map(() => "?").join(", ")})`
+      : "";
   const rows = db
     .prepare(
       `SELECT id, base_strength, access_count, status,
               access_count - COALESCE(promotion_last_count, 0) AS delta
          FROM memories
-        WHERE access_count > COALESCE(promotion_last_count, 0)`,
+        WHERE access_count > COALESCE(promotion_last_count, 0)${archivedSql}`,
     )
-    .all() as Array<{
+    .all(...archivedIds) as Array<{
     id: string;
     base_strength: number | null;
     access_count: number | null;
@@ -1906,11 +1930,24 @@ export function stageMemoryCapEviction(
   db: Database.Database,
   dryRun: boolean,
   cap: number,
+  /** #668: archived space ids — excluded from BOTH the count and the victim
+   *  select (the #422 absorbed rule extended by owner ruling 3a): an
+   *  invisible frozen row neither consumes headroom nor becomes a victim.
+   *  This is the silent-loss guard — a cap must never delete what archive
+   *  promised to keep. */
+  archivedSpaces?: ReadonlySet<string>,
 ): { cap: number; evicted: number } {
   // `0` = explicitly disabled (current/legacy behaviour). The guard is on `<=`
   // not `===` to also absorb a stray negative (readNonNegativeConfig already
   // rejects negatives at the boundary, but this stage is callable directly).
   if (cap <= 0) return { cap, evicted: 0 };
+
+  // #668: the archived predicate, parameterized + NULL-safe (spaceOf in SQL).
+  const archivedIds = archivedSpaces && archivedSpaces.size > 0 ? [...archivedSpaces] : [];
+  const archivedSql =
+    archivedIds.length > 0
+      ? ` AND COALESCE(NULLIF(privacy, ''), 'standard') NOT IN (${archivedIds.map(() => "?").join(", ")})`
+      : "";
 
   // #422 (#317 discipline): the cap keys off LIVE (non-absorbed) rows on BOTH
   // the count and the victim SELECT — absorbed rows are invisible evidence
@@ -1920,8 +1957,10 @@ export function stageMemoryCapEviction(
   // predicate, so the enforced and displayed caps cannot disagree.
   const count = (
     db
-      .prepare("SELECT COUNT(*) AS c FROM memories WHERE COALESCE(status, '') != 'absorbed'")
-      .get() as { c: number }
+      .prepare(
+        `SELECT COUNT(*) AS c FROM memories WHERE COALESCE(status, '') != 'absorbed'${archivedSql}`,
+      )
+      .get(...archivedIds) as { c: number }
   ).c;
   if (count <= cap) return { cap, evicted: 0 };
 
@@ -1937,9 +1976,9 @@ export function stageMemoryCapEviction(
     .prepare(
       `SELECT id, base_strength, last_accessed, created_at
          FROM memories
-        WHERE COALESCE(status, '') != 'absorbed'`,
+        WHERE COALESCE(status, '') != 'absorbed'${archivedSql}`,
     )
-    .all() as Array<{
+    .all(...archivedIds) as Array<{
     id: string;
     base_strength: number | null;
     last_accessed: string | null;
@@ -2041,12 +2080,15 @@ async function skippedRunResolutionReport(
     (n) => n > 0 && n <= 1,
   );
 
+  // #668: the quiet-night zone takes the SAME archived exclusion as the main
+  // path's (a frozen row is never a merge candidate on any night).
   const merges = await runDeterministicMergeZone(db, {
     stateDir,
     threshold: autoMergeThreshold,
     dryRun,
     acquireLock: options.acquireLock,
     deadline: options.deadline,
+    excludeSpaces: options.archivedSpaces,
   });
 
   const bandStats: Record<string, ResolutionBandStat> = {};
@@ -2167,6 +2209,11 @@ export async function runConsolidation(
    * #642: the resolved SpaceDef list (config order) — reflection cohort
    * order, each space's privacyLine, and the importance batch order. Default
    * [] = the pre-#642 two-pool shape.
+   *
+   * #668: ALSO the source of the run's ARCHIVED set (archivedSpaceIds, derived
+   * once at the top) — every gate in the consolidation table keys off it.
+   * The nightly passes its resolved list; a caller that passes none runs with
+   * no archived spaces (every pre-#668 caller).
    */
   spaces?: SpaceDef[],
 ): Promise<ConsolidationReport> {
@@ -2180,6 +2227,23 @@ export async function runConsolidation(
 
   // Stage 1: Pre-check
   const precheck = stagePrecheck(db, stateDir);
+
+  // #668 — the ARCHIVED set, derived ONCE from the `spaces` param this
+  // function already receives, and the one row predicate every gate below
+  // consumes (the design note's consolidation table). An archived space's
+  // rows take part in NO stage: never scored, never settled, never reflected
+  // on, never classified, never linked, never judged, never promoted, never
+  // counted or evicted by the cap, never pruned, never merged. Empty set =
+  // every pre-#668 run, byte-identical.
+  const archived = archivedSpaceIds(spaces ?? []);
+  const archivedIds = [...archived];
+  // The same predicate in SQL (NULL-safe stamp normalization as spaceOf),
+  // parameterized — used where the stage's own query is the seam.
+  const archivedSql =
+    archivedIds.length > 0
+      ? ` AND COALESCE(NULLIF(privacy, ''), 'standard') NOT IN (${archivedIds.map(() => "?").join(", ")})`
+      : "";
+  const isArchivedRow = (m: { privacy?: string | null }): boolean => archived.has(spaceOf(m.privacy));
 
   // #478: the importance pool is ROW-AGE bound — young (ingested within
   // IMPORTANCE_SETTLE_WINDOW_DAYS) ∪ never-scored. The lastConsolidated
@@ -2195,15 +2259,16 @@ export async function runConsolidation(
   ).toISOString();
   // getMemoriesSince keys on ingested_at only — absorbed rows (invisible to
   // recall) are filtered here in the same vocabulary getUnscoredMemories
-  // uses in SQL: no LLM call on dead evidence.
+  // uses in SQL: no LLM call on dead evidence. #668: archived rows are
+  // filtered beside them — never scored, never settled.
   const young = storage
     .getMemoriesSince(db, settleCutoff)
-    .filter((m) => m.status !== "absorbed");
+    .filter((m) => m.status !== "absorbed" && !isArchivedRow(m));
   const youngIds = new Set(young.map((m) => m.id));
 
   // Also check for unscored memories (#425 watermark pool) — first settle is
   // age-independent, so a row used before its first score is never stranded.
-  const unscored = storage.getUnscoredMemories(db);
+  const unscored = storage.getUnscoredMemories(db).filter((m) => !isArchivedRow(m));
   const scoreMemories = [
     ...young,
     ...unscored.filter((m) => !youngIds.has(m.id)),
@@ -2219,15 +2284,23 @@ export async function runConsolidation(
   // #477: absorbed dedup losers (tags cleared, domain NULLed by the merge)
   // are dead evidence — they must not keep the no-fit scope (and the run)
   // alive every night. Same predicate spelling as getUnscoredMemories.
+  // #668: an archived untagged row is not in scope either (frozen).
   const nofitInScope = (
     db
       .prepare(
-        "SELECT COUNT(*) AS n FROM memories WHERE domain IS NULL AND COALESCE(status, '') != 'absorbed'",
+        `SELECT COUNT(*) AS n FROM memories WHERE domain IS NULL AND COALESCE(status, '') != 'absorbed'${archivedSql}`,
       )
-      .get() as {
+      .get(...archivedIds) as {
       n: number;
     }
   ).n;
+
+  // The watermark cohort feeds reflection + links below. #668: archived rows
+  // are filtered out ONCE here — one filter feeding both stages — so an
+  // archived pool never forms a reflection cohort and an archived row is
+  // never a link-discovery source (its neighbours are same-space by
+  // construction, so no live row reaches it either).
+  const newMemories = precheck.newMemories.filter((m) => !isArchivedRow(m));
 
   // #478: the quiet-night gate is the UNION — watermark cohort OR young OR
   // unscored OR no-fit scope. A stuck watermark alone must never silence
@@ -2235,15 +2308,15 @@ export async function runConsolidation(
   // semantics are the reason a deferred run holds the watermark at all).
   const skip =
     scoreMemories.length === 0 &&
-    precheck.newMemories.length === 0 &&
+    newMemories.length === 0 &&
     nofitInScope === 0;
 
   report.stages.precheck = {
     skip,
     reason: skip
       ? precheck.reason
-      : `${precheck.newMemories.length} new (watermark) + ${young.length} young + ${scoreMemories.length - young.length} unscored memories`,
-    new_memory_count: precheck.newMemories.length,
+      : `${newMemories.length} new (watermark) + ${young.length} young + ${scoreMemories.length - young.length} unscored memories`,
+    new_memory_count: newMemories.length,
     unscored_count: unscored.length,
   };
 
@@ -2253,7 +2326,7 @@ export async function runConsolidation(
   // and a used row must be promoted BEFORE eviction victims are chosen (a
   // promoted row survives a cap it would otherwise lose). Zero LLM — it sits
   // before the BudgetTracker exists, ungated by budget and deadline.
-  report.stages.promotion = stagePromotion(db, dryRun);
+  report.stages.promotion = stagePromotion(db, dryRun, archived);
 
   // Memory cap eviction (#245) — runs BEFORE the precheck skip so the corpus
   // is bounded even on quiet nights (no new memories → precheck would skip,
@@ -2262,6 +2335,7 @@ export async function runConsolidation(
     db,
     dryRun,
     memorySoftCap ?? DEFAULT_MEMORY_SOFT_CAP,
+    archived,
   );
 
   if (skip) {
@@ -2271,7 +2345,7 @@ export async function runConsolidation(
     // stage report (telemetry's "skipped = zero LLM work" stays true), and
     // the zone never runs twice: the main path runs it INSIDE the stage, this
     // skip path returns before that.
-    report.stages.reconsolidation = await skippedRunResolutionReport(db, dryRun, stateDir, { ...reconsolidationOptions, deadline });
+    report.stages.reconsolidation = await skippedRunResolutionReport(db, dryRun, stateDir, { ...reconsolidationOptions, deadline, archivedSpaces: archived });
     report.status = "skipped";
     report.completed_at = new Date().toISOString();
     return report;
@@ -2342,7 +2416,7 @@ export async function runConsolidation(
     } else {
       report.stages.reflection = await stageReflection(
         db,
-        precheck.newMemories,
+        newMemories,
         llm,
         budget,
         embedFn,
@@ -2373,6 +2447,7 @@ export async function runConsolidation(
             deadline,
             confidentialLlm,
             spaceClients,
+            archived,
           );
         }
       } else {
@@ -2385,7 +2460,7 @@ export async function runConsolidation(
     if (!deadline?.hit("links")) {
       report.stages.links = await stageLinks(
         db,
-        precheck.newMemories,
+        newMemories,
         embedFn,
         dryRun,
         llm,
@@ -2403,13 +2478,13 @@ export async function runConsolidation(
     if (!deadline?.hit("reconsolidation")) {
       report.stages.reconsolidation = await stageReconsolidation(
         db, llm, budget, embedFn, dryRun, stateDir,
-        { ...reconsolidationOptions, deadline, confidentialLlm, spaceClients },
+        { ...reconsolidationOptions, deadline, confidentialLlm, spaceClients, archivedSpaces: archived },
       );
     }
 
     // Stage 4: Decay & Prune
     if (!deadline?.hit("decay_prune")) {
-      report.stages.decay_prune = stageDecayPrune(db, dryRun);
+      report.stages.decay_prune = stageDecayPrune(db, dryRun, archived);
     }
 
     // (Memory cap eviction moved before the precheck skip — see above.)

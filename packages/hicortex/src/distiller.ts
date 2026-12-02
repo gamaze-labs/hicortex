@@ -512,8 +512,8 @@ async function distillChunk(
 
 /**
  * The NO_EXTRACT check distillChunk applies to an LLM response. EXPORTED and
- * shared (not copy-pasted) with scripts/distill-ab-check/, whose counts must
- * classify empty verdicts exactly as production does (#339 CR finding 3).
+ * shared (not copy-pasted) with the distillation A/B harness, whose counts
+ * must classify empty verdicts exactly as production does (#339 CR finding 3).
  * Tolerant by design: a literal NO_EXTRACT anywhere in the first 20 chars
  * counts (models prepend stray whitespace or a short phrase).
  */
@@ -705,11 +705,10 @@ export interface DistilledEntry {
  * decisions). The tag letters stay stable so neither the prompt nor the
  * parser needs to change; only this mapping table moves.
  *
- * EXPORTED (with parseDistilledEntries) for scripts/distill-ab-check/ (#339 CR
- * finding 3): the A/B harness computes its counts from each variant build's own
+ * EXPORTED (with parseDistilledEntries) for the distillation A/B harness
+ * (#339 CR finding 3): the A/B harness computes its counts from each variant build's own
  * parser instead of a copy-pasted mirror, so harness numbers are by construction
- * the numbers that build's production would store. tests/distill-ab-parser-contract.test.ts
- * pins the src and dist parsers against the same corpus.
+ * the numbers that build's production would store.
  */
 export function typeFromTag(letter: string | undefined): DistilledEntry["memoryType"] {
   switch (letter) {

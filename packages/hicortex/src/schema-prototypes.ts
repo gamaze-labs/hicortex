@@ -34,6 +34,30 @@ import type { EmbedFn } from "./retrieval.js";
 export const PROTOTYPE_MIN_MEMBERS = 5;
 
 // ---------------------------------------------------------------------------
+// #668 — the archived-space seam for the three reconsolidation passes
+// ---------------------------------------------------------------------------
+
+/**
+ * The SQL fragment + params that EXCLUDE rows of the given ARCHIVED spaces
+ * from a query that joins `memories` under the alias `m`: empty/absent set →
+ * an empty fragment (every pre-#668 caller is byte-identical). The stamp is
+ * normalized IN SQL exactly as spaceOf does in JS — NULL/''/'standard' is the
+ * shared pool and never archived — because a bare `privacy NOT IN (…)` would
+ * evaluate NULL NOT IN (x) to NULL and silently drop every pre-v27 row.
+ * Parameterized, never inlined; the caller AND-conjoins it.
+ */
+function excludeArchivedFragment(
+  excludeSpaces: ReadonlySet<string> | undefined,
+): { sql: string; params: string[] } {
+  if (!excludeSpaces || excludeSpaces.size === 0) return { sql: "", params: [] };
+  const ids = [...excludeSpaces];
+  return {
+    sql: ` AND COALESCE(NULLIF(m.privacy, ''), 'standard') NOT IN (${ids.map(() => "?").join(", ")})`,
+    params: ids,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Vector helpers (local — this module must not import storage.ts, which
 // imports derivePrimary from here; keep the dependency one-way)
 // ---------------------------------------------------------------------------
@@ -193,13 +217,24 @@ export function loadDomainPrototypes(db: Database.Database): Map<string, Float32
  * plus per-domain stats. Rows in domain_prototypes are REPLACED per domain;
  * domains removed from the config keep a stale row until the next config-set
  * change (harmless — nothing reads prototypes outside the configured set).
+ *
+ * #668: `excludeSpaces` (archived space ids) leaves those spaces' rows OUT of
+ * every centroid — the prototypes then drift with the LIVE corpus only, so an
+ * archived row's frozen weight stays exactly what it was. (The prototype
+ * itself is shared per domain; a live row's weight still recomputes against
+ * the live-drifted prototype below, which is the pre-#668 behavior for it.)
  */
 export async function computeDomainPrototypes(
   db: Database.Database,
   domains: DomainDef[],
   getEmbedFn: () => Promise<EmbedFn>,
+  excludeSpaces?: ReadonlySet<string>,
 ): Promise<{ prototypes: Map<string, Float32Array>; stats: PrototypeStat[] }> {
-  const memberStmt = db.prepare("SELECT memory_id FROM memory_tags WHERE tag = ?");
+  const excl = excludeArchivedFragment(excludeSpaces);
+  const memberStmt = db.prepare(
+    `SELECT mt.memory_id FROM memory_tags mt JOIN memories m ON m.id = mt.memory_id
+     WHERE mt.tag = ?${excl.sql}`,
+  );
   const upsert = db.prepare(
     `INSERT OR REPLACE INTO domain_prototypes (domain, embedding, member_count, updated_at)
      VALUES (?, ?, ?, ?)`,
@@ -209,7 +244,7 @@ export async function computeDomainPrototypes(
   const stats: PrototypeStat[] = [];
 
   for (const d of domains) {
-    const memberIds = (memberStmt.all(d.name) as Array<{ memory_id: string }>)
+    const memberIds = (memberStmt.all(d.name, ...excl.params) as Array<{ memory_id: string }>)
       .map((r) => r.memory_id);
 
     // Collect member embeddings (a tag row without a vector is skipped — it
@@ -312,14 +347,22 @@ export function bestPrototypeMatch(
  * prototype (out-of-vocabulary leftovers), are set to NULL. Cheap: one point
  * lookup per distinct memory + one dot product per tag row (3–5k on the
  * production corpus).
+ *
+ * #668: `excludeSpaces` leaves archived rows' tag weights UNTOUCHED — the
+ * frozen weight is neither recomputed nor nulled.
  */
 export function recomputeAllTagWeights(
   db: Database.Database,
   prototypes: Map<string, Float32Array>,
+  excludeSpaces?: ReadonlySet<string>,
 ): { updated: number; nulled: number } {
+  const excl = excludeArchivedFragment(excludeSpaces);
   const rows = db
-    .prepare("SELECT memory_id, tag FROM memory_tags ORDER BY memory_id")
-    .all() as Array<{ memory_id: string; tag: string }>;
+    .prepare(
+      `SELECT mt.memory_id, mt.tag FROM memory_tags mt JOIN memories m ON m.id = mt.memory_id
+       WHERE 1 = 1${excl.sql} ORDER BY mt.memory_id`,
+    )
+    .all(...excl.params) as Array<{ memory_id: string; tag: string }>;
   const update = db.prepare(
     "UPDATE memory_tags SET weight = ? WHERE memory_id = ? AND tag = ?",
   );
@@ -356,22 +399,29 @@ export function recomputeAllTagWeights(
  *
  * Memories with NO memory_tags rows are untouched (e.g. infra-skipped rows
  * awaiting classification — issue #150 discipline).
+ *
+ * #668: `excludeSpaces` leaves archived rows' derived PRIMARY untouched —
+ * their tag weights are frozen, so argmax over them could only re-derive the
+ * same value or, against a drifted prototype, silently CHANGE a frozen row.
  */
 export function refreshPrimaries(
   db: Database.Database,
   domains: DomainDef[],
+  excludeSpaces?: ReadonlySet<string>,
 ): { examined: number; updated: number } {
   // `domains` is accepted for API symmetry with the other reconsolidation
   // passes (which need prototypes/weights); the primary is now pure argmax
   // and does not depend on the domain set.
   void domains;
+  const excl = excludeArchivedFragment(excludeSpaces);
   const rows = db
     .prepare(
       `SELECT mt.memory_id, mt.tag, mt.weight, m.domain
        FROM memory_tags mt JOIN memories m ON m.id = mt.memory_id
+       WHERE 1 = 1${excl.sql}
        ORDER BY mt.memory_id, mt.rowid`,
     )
-    .all() as Array<{ memory_id: string; tag: string; weight: number | null; domain: string | null }>;
+    .all(...excl.params) as Array<{ memory_id: string; tag: string; weight: number | null; domain: string | null }>;
 
   // Group per memory, preserving rowid (LLM) order within each group.
   const byMemory = new Map<string, { tags: WeightedTag[]; domain: string | null }>();

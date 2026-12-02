@@ -3,9 +3,12 @@
  * Hicortex CLI — entry point for `npx @gamaze/hicortex <command>`.
  *
  * Commands:
+ *   --version  Print the package version (one line) and exit 0
  *   server     Start the MCP HTTP/SSE server (persistent daemon)
  *   mcp        Speak MCP over stdio (bridge to the local daemon or HICORTEX_SERVER_URL)
  *   init       Detect existing setup and configure for CC/OC
+ *              init plan / init apply --answers <file>   the agent-driven interview (#670)
+ *   doctor     Prove the install works (server, model, nightly, harnesses) — exit 0/1/2
  *   nightly    Run capture + consolidate (manual trigger)
  *              nightly --capture-only     Capture only, skip consolidation
  *              nightly --consolidate-only Consolidate only, skip capture (hosted service)
@@ -20,6 +23,10 @@
  *              reconcile-projects --apply  Execute the renames (default: dry
  *                                      run); canonicalizes existing rows via
  *                                      the case fold + the projectAliases map
+ *   purge-test-memories  Remove memories left by scheduled test/validation runs
+ *              purge-test-memories --apply --confirm <token>  Delete them (default:
+ *                                      dry run); timestamp-shaped agent names only,
+ *                                      backup first, one verified transaction
  *   sweep-volatile  One-shot sweep of volatile GH-status/version rows (#489)
  *              sweep-volatile --apply  Demote matches via absorb (default:
  *                                      dry run; backup first, audit trail)
@@ -31,11 +38,45 @@
  *              unassign, or `space <name>` inside a workspace (one command)
  */
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { readValueFlag, resolveCommandAlias } from "./cli-args.js";
+// Type-only: erased at compile time, so cli.ts still imports nothing heavy statically.
+import type { ApplyFlags, InstallMode } from "./install-questions.js";
 
 const command = resolveCommandAlias(process.argv[2]);
 
 switch (command) {
+  case "--version": {
+    // Must exist and exit 0: init's supervisor smoke test (#276) probes the
+    // resolved binary with `--version`, so without this handler every install
+    // whose `which hicortex` is a durable global binary printed the false
+    // "could not run with the generated PATH" warning (#664). No
+    // process.exit — the process ends with 0 once stdout (a pipe under an
+    // agent) has flushed.
+    const pkg = JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf-8")) as { version: string };
+    console.log(pkg.version);
+    break;
+  }
+
+  case "doctor": {
+    // #670: prove the install WORKS (server reachable, the model answers,
+    // capture scheduled, harnesses connected) — not merely that it is
+    // configured. The exit code tells the truth: 0 healthy, 1 a required
+    // check failed, 2 degraded (a warning). exitCode, not exit(): an agent
+    // reads the report through a pipe and process.exit() can truncate it.
+    const json = process.argv.includes("--json");
+    import("./doctor.js").then(({ runDoctor }) => {
+      runDoctor({ json }).then((code) => {
+        if (code !== 0) process.exitCode = code;
+      }).catch((err: unknown) => {
+        console.error("[hicortex] Doctor failed:", err);
+        process.exit(1);
+      });
+    });
+    break;
+  }
+
   case "server": {
     const portArg = process.argv.indexOf("--port");
     const port = portArg !== -1 ? parseInt(process.argv[portArg + 1], 10) : undefined;
@@ -73,8 +114,39 @@ switch (command) {
   }
 
   case "init": {
-    const serverArg = process.argv.indexOf("--server");
-    const serverUrl = serverArg !== -1 ? process.argv[serverArg + 1] : undefined;
+    // #670: secrets never travel as command-line values — argv leaks into
+    // shell history and process lists. Refused before anything else runs; the
+    // message names the safe sources, never the value.
+    const secretFlags: Array<[string, string]> = [
+      ["--token", "Pass the token with --token-file <path> or --token-stdin instead."],
+      [
+        "--api-key",
+        'Put the model API key in the answers file ("model": { "choice": "openai-compatible", "apiKey": "…" }) and run `init apply --answers <file>`.',
+      ],
+    ];
+    for (const [flag, how] of secretFlags) {
+      if (process.argv.some((a) => a === flag || a.startsWith(`${flag}=`))) {
+        console.error(
+          `[hicortex] init: ${flag} is never accepted as a command-line argument — argv leaks into shell history ` +
+            `and process lists. ${how}`,
+        );
+        process.exit(1);
+      }
+    }
+    const usage = (msg: string): never => {
+      console.error(`[hicortex] init: ${msg}`);
+      process.exit(1);
+    };
+    /** A value flag's value; `-` is a value (`--answers -` reads stdin). A missing value is a usage error. */
+    const valueFlag = (flag: string, hint: string): string | undefined => {
+      const i = process.argv.indexOf(flag);
+      if (i === -1) return undefined;
+      const val = process.argv[i + 1];
+      if (val === undefined || (val.startsWith("--") && val !== "-")) usage(`${flag} requires a value, e.g. ${hint}`);
+      return val;
+    };
+    const json = process.argv.includes("--json");
+    const repairConfig = process.argv.includes("--repair-config");
     let agentName: string | undefined;
     try {
       agentName = readValueFlag(process.argv, "--agent-name");
@@ -82,16 +154,76 @@ switch (command) {
       console.error("[hicortex] init: --agent-name requires a value, e.g. --agent-name my-agent");
       process.exit(1);
     }
-    const repairConfig = process.argv.includes("--repair-config");
-    import("./init.js").then(({ runInit }) => {
-      runInit({ serverUrl, agentName, repairConfig }).catch((err) => {
-        // Operator-fixable failures (a malformed config.json) carry a complete,
-        // actionable message — print that alone. A stack trace would bury it.
-        // Anything else is a real bug and gets the full error object.
-        const operatorFixable = err instanceof Error && /^Refusing to (read|write) /.test(err.message);
-        console.error("[hicortex] Init failed:", operatorFixable ? err.message : err);
-        process.exit(1);
+    let tokenFile: string | undefined;
+    try {
+      tokenFile = readValueFlag(process.argv, "--token-file");
+    } catch {
+      console.error("[hicortex] init: --token-file requires a file path, e.g. --token-file ~/.hicortex-token");
+      process.exit(1);
+    }
+    const tokenStdin = process.argv.includes("--token-stdin");
+    const setExitCode = (code: number): void => {
+      // Non-zero = cancelled, refused or incomplete (the output names it). exitCode,
+      // not exit(): stdout is a pipe when an agent runs the CLI and process.exit()
+      // can truncate it (#664/#670).
+      if (code !== 0) process.exitCode = code;
+    };
+    const failWith = (err: unknown): void => {
+      // Operator-fixable failures (a malformed config.json) carry a complete,
+      // actionable message — print that alone. A stack trace would bury it.
+      // Anything else is a real bug and gets the full error object.
+      const operatorFixable = err instanceof Error && /^Refusing to (read|write) /.test(err.message);
+      console.error("[hicortex] Init failed:", operatorFixable ? err.message : err);
+      process.exit(1);
+    };
+
+    // The interview flow (#670): `init plan` reads, `init apply` installs from
+    // the answers. A subcommand is argv[3] and never a flag.
+    const subcommand = process.argv[3];
+    if (subcommand === "plan") {
+      import("./init.js").then(({ runPlan }) => {
+        runPlan({ json }).then(setExitCode).catch(failWith);
       });
+      break;
+    }
+    if (subcommand === "apply") {
+      const mode = valueFlag("--mode", "--mode server");
+      if (mode !== undefined && mode !== "server" && mode !== "client") usage(`--mode must be server or client (got ${JSON.stringify(mode)})`);
+      const flags: ApplyFlags = {
+        mode: mode as InstallMode | undefined,
+        server: valueFlag("--server", "--server https://myserver.example.com"),
+        modelChoice: valueFlag("--model-choice", "--model-choice ollama"),
+        ollamaModel: valueFlag("--ollama-model", "--ollama-model qwen3.5:4b"),
+        baseUrl: valueFlag("--base-url", "--base-url https://api.example.com/v1"),
+        llmModel: valueFlag("--llm-model", "--llm-model gpt-example"),
+        clients: valueFlag("--clients", "--clients claude-code,pi"),
+        claudeDesktop: process.argv.includes("--claude-desktop") ? true : undefined,
+        tokenFile,
+        tokenStdin,
+      };
+      import("./init.js").then(({ runApply }) => {
+        runApply({ answers: valueFlag("--answers", "--answers hicortex-answers.json"), json, flags, agentName, repairConfig })
+          .then(setExitCode)
+          .catch((err: unknown) => {
+            if (json) {
+              console.log(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+              process.exitCode = 1;
+              return;
+            }
+            failWith(err);
+          });
+      });
+      break;
+    }
+
+    const serverArg = process.argv.indexOf("--server");
+    const serverUrl = serverArg !== -1 ? process.argv[serverArg + 1] : undefined;
+    // --clients <list>: only these harnesses are set up (#664 item 6).
+    const clients = valueFlag("--clients", "--clients claude-code,pi");
+    import("./init.js").then(({ runInit }) => {
+      runInit({ serverUrl, agentName, repairConfig, tokenFile, tokenStdin, clients })
+        .then(setExitCode)
+        .catch(failWith);
     });
     break;
   }
@@ -398,14 +530,16 @@ switch (command) {
   }
 
   case "space": {
-    // #642 AC-13: space management against the AC-10 admin API — the SAME
-    // endpoints the dashboard's space management card drives (one API, two
-    // interfaces). `space list|assign|unassign` are the explicit forms; ANY
-    // other argv[3] is a SPACE NAME — the one-command form that assigns the
-    // CURRENT workspace (its #600 sanitized basename as the agent id). Bare
-    // `space` prints the usage: there is no create/remove (a space exists by
-    // config presence, the `domains` precedent). The runner owns URL/token
-    // resolution + authed fetch (the identity-cli layout); this stays thin.
+    // #642 AC-13 + #662: space management against the admin API — the SAME
+    // endpoints the console's Spaces overlay drives (one API, two
+    // interfaces). `space list|create|edit|rename|delete|assign|unassign`
+    // and the #668 `space archive|unarchive` are the explicit forms (every
+    // write applies live on the server — no
+    // config.json edit, no restart); ANY other argv[3] is a SPACE NAME — the
+    // one-command form that assigns the CURRENT workspace (its #600 sanitized
+    // basename as the agent id). Bare `space` prints the usage. The runner
+    // owns URL/token resolution + authed fetch (the identity-cli layout);
+    // this stays thin.
     const args = process.argv.slice(3);
     import("./spaces-cli.js").then(({ runSpacesCommand, SpacesCliError }) => {
       runSpacesCommand(args).catch((err) => {
@@ -439,6 +573,49 @@ switch (command) {
         console.error(err instanceof Error ? err.message : `[hicortex] sweep-volatile failed: ${err}`);
         process.exit(1);
       });
+    });
+    break;
+  }
+
+  case "purge-test-memories": {
+    // #665 item 2b: remove the memories scheduled validation / test runs left
+    // in the store — timestamp-shaped agent names ONLY (a bare number such as
+    // `claude-code/7` is a real agent and never matches). Mirrors `dedup`:
+    // dry-run default, --apply explicit (capture lock → backup → ONE
+    // transaction, verified before commit), plus `--confirm <token>` — the
+    // token the dry run prints, binding the deletion to the list the
+    // operator saw. Flags parsed here, the runner lives in
+    // purge-test-memories.ts so this switch stays thin.
+    const args = process.argv.slice(3);
+    let dbPath: string | undefined;
+    try {
+      dbPath = readValueFlag(args, "--db");
+    } catch {
+      console.error("[hicortex] purge-test-memories: --db requires a path value");
+      process.exit(1);
+    }
+    let confirmToken: string | undefined;
+    try {
+      confirmToken = readValueFlag(args, "--confirm");
+    } catch {
+      console.error(
+        "[hicortex] purge-test-memories: --confirm requires a value — run the dry run first " +
+          "(`hicortex purge-test-memories`) and pass the token it prints"
+      );
+      process.exit(1);
+    }
+    const purgeOptions = { apply: args.includes("--apply"), dbPath, confirmToken };
+    import("./purge-test-memories.js").then(({ runPurgeTestMemories, PurgeRefusedError }) => {
+      runPurgeTestMemories(purgeOptions).catch((err) => {
+        // A refusal carries a complete, actionable message (and the true
+        // "nothing was changed") — print that alone; anything else is a bug.
+        if (err instanceof PurgeRefusedError) console.error(err.message);
+        else console.error(err instanceof Error ? err.message : `[hicortex] purge-test-memories failed: ${err}`);
+        process.exit(1);
+      });
+    }).catch((err) => {
+      console.error("[hicortex] purge-test-memories failed:", err);
+      process.exit(1);
     });
     break;
   }
@@ -490,8 +667,9 @@ switch (command) {
 
   case "identity": {
     // Standing identity layer edit surface (spec §6; renamed from context in
-    // 0.18 #264): show|edit against the configured server. Secondary to the
-    // /identity/ui Web UI; for headless boxes. The legacy `context` command is
+    // 0.18 #264): show|edit against the configured server. The dashboard's
+    // Customization drawer is the primary surface (#659); this remains for
+    // headless boxes. The legacy `context` command is
     // kept as a hidden backcompat alias via resolveCommandAlias so old scripts
     // and muscle memory keep working.
     const args = process.argv.slice(3);
@@ -528,7 +706,11 @@ switch (command) {
 
   case "uninstall":
     import("./uninstall.js").then(({ runUninstall }) => {
-      runUninstall().catch((err) => {
+      runUninstall()
+        .then((code) => {
+          if (code !== 0) process.exitCode = code; // same discipline as init
+        })
+        .catch((err) => {
         console.error("[hicortex] Uninstall failed:", err);
         process.exit(1);
       });
@@ -570,21 +752,47 @@ switch (command) {
 Usage: hicortex <command> [options]
 
 Commands:
+  --version       Print the package version and exit
   server          Start the MCP HTTP/SSE server (server mode)
   mcp             Speak MCP over stdio (bridge to the local daemon or HICORTEX_SERVER_URL)
   init            Set up Hicortex (server mode, local DB + daemon)
                   Scaffolds 5 editable default memory domains (Work, Personal,
                   People, Health, Finance) in ~/.hicortex/config.json
   init --server <url>  Set up as client (remote server)
+  init --server <url> --token-file <path> | --token-stdin
+                        Client mode: the server's auth token from a file or from stdin —
+                        never a --token <value> argument (argv leaks into shell history
+                        and process lists); the token is never printed
   init --agent-name <name>  Opt in to a per-agent identity id (default: unset — shared global identity)
                             Pass --agent-name "" to clear it back to global
   init --repair-config  Recover from a malformed ~/.hicortex/config.json: move it to
                         config.json.corrupt-<timestamp> and rebuild. Nothing is deleted.
                         Mints a NEW authToken — every thin client must be updated.
+  init --clients <list>  Only these harnesses are set up: a comma list of claude-code, hermes,
+                        pi, opencode, openclaw (Claude Code included only when listed).
+                        Default: every detected harness + Claude Code
+  init plan       Read-only: what an install finds, the questions it asks with their options,
+                  and the answers-file format — for an agent driving the install (#670)
+  init apply --answers <file> | -   Install from the answers (a JSON file; - reads stdin).
+                        Nothing is written while an answer is open or contradictory
+                        (OPEN lines, exit 2). Non-secret answers may be flags — --mode,
+                        --server, --model-choice, --ollama-model, --base-url, --llm-model,
+                        --clients, --claude-desktop — and flags override the file.
+                        Secrets ride ONLY in the file: there is no --api-key and no --token
+                        value flag (both are refused)
+  doctor          Prove the install WORKS, not merely that it is configured: the server
+                  reachable, the model answers (one small real call), the nightly scheduled
+                  (enabled AND active), the store readable, every harness chosen at install
+                  connected. Read-only — never repairs, never changes config, never restarts
+                  anything. Exit 0 healthy / 2 degraded (a warning, e.g. a client's unscheduled
+                  nightly) / 1 broken (a required check failed). --json: one JSON document
+                  on stdout
   nightly         Run nightly denoise + capture + consolidate
   relink          Resumable link-discovery pass over the ENTIRE corpus (server mode)
   dedup           Cluster + merge near-duplicate memories (server mode; dry run by default)
   reconcile-projects  Canonicalize existing project labels (server mode; dry run by default)
+  purge-test-memories  Remove memories left by scheduled test/validation runs (server mode;
+                    dry run by default — --apply --confirm <token> deletes; backup first)
   backfill-spaces  Stamp history by space assignment — members + path patterns, per space
                     (#642; server mode; dry run by default — --apply executes: backup +
                     capture lock + stamp; never moves an already-stamped row)
@@ -596,10 +804,15 @@ Commands:
                     rotates); confidential [path] writes, --off [path] removes
   space           Manage spaces — private memory pools (#642)
                     space list                       spaces, members, counts, unassigned agents
+                    space create <id> --name <n>     create a space (applies live, no restart)
+                    space edit <id> [flags]          edit name / paths / privacy line (applies live)
+                    space rename <old> <new>         rename a space's id (re-stamps its rows, backup first)
+                    space delete <id> --move|--delete delete a space (memories to the shared pool, or removed)
+                    space archive <id>                freeze a space: memories stay, invisible to every agent (#668)
+                    space unarchive <id>              restore an archived space: visible again, consolidation resumes
                     space assign <agent> <space>     add an agent to a space (applies live)
                     space unassign <agent> <space>   remove an agent (it drops to shared-only)
                     space <name>                     inside a workspace: assign it in one command
-                    (no create/remove — a space exists by config presence, the domains precedent)
   history         Show a memory's rewrite history, or roll one back (server mode)
                   history <id>                List rewrite events (read-only)
                   history --rollback <row>    Undo one rewrite + un-absorb its triggers
@@ -619,7 +832,9 @@ Commands:
 
 Options:
   server --port <n>    Port (default: 8787)
-  server --host <h>    Host (default: 127.0.0.1)
+  server --host <h>    Bind address (default: 0.0.0.0 — every interface, so remote
+                       agents can connect). Remote callers need the auth token;
+                       localhost bypasses it
   nightly --dry-run         Preview without changes
   nightly --capture-only    Capture only, skip consolidation (safe to run multiple times/day)
   nightly --consolidate-only  Consolidate only, skip capture (hosted-service per-tenant runs)
@@ -638,6 +853,15 @@ Options:
   reconcile-projects --apply  Execute the project renames (default: dry run, report only)
                              Backup first; renames memories + distill_queue only
   reconcile-projects --db <path>  DB path override (defaults to the configured DB)
+  purge-test-memories            Dry run by default: list every timestamp-shaped test source (memories,
+                             lessons, queued segments, date range) and print a confirm token — zero writes
+  purge-test-memories --apply --confirm <token>  Delete them: capture lock → backup (<home>/backups/
+                             pre-purge-test-memories-<ISO>.tar.gz) → ONE transaction, verified before commit;
+                             refuses without the token the dry run printed
+                             ONLY <harness>/<YYYY> and <harness>/<YYYYMMDD>T<HHMM> names are selected —
+                             a bare number (claude-code/7) is a real agent and never matches; refuses if a
+                             candidate is in a private/confidential space or is an observed agent
+  purge-test-memories --db <path>  DB path override (defaults to the configured DB)
   backfill-spaces --apply   Execute the stamps (default: dry run, report only)
                              Backup + capture lock first; stamps memories + distill_queue
                              shared → space ONLY (per-space member rosters + path patterns
@@ -663,13 +887,26 @@ Options:
   confidential --off [path]  Remove the marker (succeeds when absent; no key needed, no network)
   space list                 Every configured space (members, memory counts, llm posture) plus the
                              observed agents assigned to no space (#642)
+  space create <id> --name <n>  Create a space (#662; optional --members a,b --paths p1,p2
+                             --privacy-line <s>) — applies live, no restart
+  space edit <id> [flags]    Edit a space's display name / paths / privacy line (--name <n>
+                             --paths p1,p2 --privacy-line <s> --clear-privacy-line; ≥ 1 flag)
+  space rename <old> <new>   Rename a space's id — re-stamps its memory + queue rows (a backup is
+                             taken first); the target must be a free id
+  space delete <id> --move|--delete  Delete a space: --move sends its memories to the shared pool
+                             (add --confirm-expose to confirm every agent will see them), --delete
+                             removes them; a backup is taken first
+  space archive <id>         Freeze a space (#668): its memories stay exactly as they are but become
+                             invisible to every agent and leave the nightly consolidation; its members move
+                             to the shared pool; nothing is deleted or moved; a backup is taken first
+  space unarchive <id>       Restore an archived space (#668): its memories are visible to its members
+                             again, the members move back in, consolidation resumes; a backup is taken first
   space assign <agent> <space>   Add an agent to a space (writes the server's config, applies live)
   space unassign <agent> <space> Remove an agent from a space (it drops to shared-only; already-
                                  captured memories stay stamped)
   space <name>               Run INSIDE a workspace: assigns THIS workspace (its folder name, the
-                             #600 agent grammar) to space <name> — the one-command form.
-                             No create/remove: a space exists by config presence (the domains
-                             precedent) — add a spaces.<id> entry to config.json on the server
+                             #600 agent grammar) to space <name> — the one-command form. Every
+                             space write applies live — no config.json edit, no restart
   history --rollback <row>  Roll back history row <row>: restores prior content/status, un-absorbs triggers
   history --db <path>       DB path override (defaults to the configured DB)
   backup --out <dir>        Write the artifact into <dir> as hicortex-<ISO>.tar.gz (default: <home>/backups)

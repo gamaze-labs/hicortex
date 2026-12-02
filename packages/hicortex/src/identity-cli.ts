@@ -1,8 +1,8 @@
 /**
  * identity-cli — `hicortex identity show|edit`, the secondary/headless edit
  * surface for the standing identity layer (spec 2026-07-12 §6; renamed 0.18
- * #264 from `context`). The Web UI (`/identity/ui`) is primary; this exists
- * for boxes without a browser.
+ * #264 from `context`). The dashboard's Customization drawer is the primary
+ * surface (#659); this exists for boxes without a browser.
  *
  *   hicortex identity show [name]   GET /identity → print all sections, or one
  *   hicortex identity edit <name>   GET section → $EDITOR → PUT if changed

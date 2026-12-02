@@ -9,7 +9,7 @@ import { sendLifecycleEvent } from "./telemetry.js";
 import { join } from "node:path";
 import { homedir, platform } from "node:os";
 import { execSync } from "node:child_process";
-import { createInterface } from "node:readline";
+import { ask, NO_ANSWER } from "./ask.js";
 import { removeLessonsBlock } from "./claude-md.js";
 
 const HICORTEX_HOME = hicortexHome();
@@ -113,17 +113,12 @@ export function removeHicortexCcHooks(settings: Record<string, unknown>): Remove
   return removed;
 }
 
-async function ask(question: string): Promise<string> {
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  return new Promise((resolve) => {
-    rl.question(question, (answer) => {
-      rl.close();
-      resolve(answer.trim());
-    });
-  });
-}
-
-export async function runUninstall(): Promise<void> {
+/**
+ * Run `uninstall`. Resolves with the process exit code (0 = ok) rather than
+ * calling process.exit(), like runInit — cli.ts sets `process.exitCode` so
+ * piped stdout flushes (#664/#670).
+ */
+export async function runUninstall(): Promise<number> {
   // Churn signal (0.15.2): ping BEFORE removing anything, while state.json
   // still holds the anonymous id. Opt-out aware; failures are swallowed.
   try {
@@ -135,10 +130,13 @@ export async function runUninstall(): Promise<void> {
 
   console.log("Hicortex — Uninstall CC Integration\n");
 
+  // No answer (stdin closed — an agent tool shell) is the default, no: the
+  // prompt is `[y/N]`, so "nobody answered" and `n` agree, and the exit code
+  // stays 0 either way.
   const answer = await ask("This will remove Hicortex from Claude Code. Your memory database is preserved. Continue? [y/N] ");
-  if (answer.toLowerCase() !== "y") {
+  if (answer === NO_ANSWER || answer.toLowerCase() !== "y") {
     console.log("Cancelled.");
-    return;
+    return 0;
   }
 
   console.log();
@@ -267,4 +265,5 @@ export async function runUninstall(): Promise<void> {
 
   console.log(`\n✓ Uninstalled. Database preserved at ${HICORTEX_HOME}/hicortex.db`);
   console.log("  To remove all data: rm -rf ~/.hicortex");
+  return 0;
 }

@@ -43,7 +43,9 @@ import {
 import { readQueueStats } from "./distill-queue.js";
 import { listCapturePauses, readFleetLastSeen, setCapturePause } from "./capture-pause.js";
 import { resolveConfidentialAgents, isConfidentialSourceAgent } from "./classification.js";
-import { resolveSpaces } from "./spaces.js";
+import { resolveSpaces, activeSpaces, isArchivedSpace } from "./spaces.js";
+import { resolveSpacesLimit } from "./spaces-api.js";
+import { spaceRowCounts } from "./spaces-store.js";
 import { listObservedAgents } from "./observed-agents.js";
 import { loadState } from "./state.js";
 import { effectiveStrength } from "./retrieval.js";
@@ -214,17 +216,34 @@ export interface SpacesFleetBlock {
   /** Config order (resolveSpaces) — the page renders one lane per space. */
   spaces: Array<{
     id: string;
+    /** #662 display name; null when unset (the page falls back to the id). */
+    name: string | null;
     /** The resolved (sanitized) members list. */
     members: string[];
+    /** #662 raw path pattern strings (the compiled forms' `raw`). */
+    paths: string[];
     /** Rows stamped with this space id (spaceOf-folded GROUP BY). */
     memoryCount: number;
+    /** #662: the memory_type 'learnings' subset of memoryCount — the delete
+     *  confirm must state memories AND lessons (owner ruling). */
+    lessonCount: number;
     /** Queued rows stamped with this space id (distill_queue). */
     queuedCount?: number;
+    /** #668: true while the space is ARCHIVED (frozen — invisible to every
+     *  agent, out of consolidation, restorable). Always present; the page
+     *  lists archived spaces in a collapsed section, not the main lanes. */
+    archived: boolean;
   }>;
-  /** Observed agents in NO space's members, newest last_seen first (the
-   *  listObservedAgents order, filtered — the operator sees the freshest
-   *  unknown workspace first). */
+  /** Observed agents in NO ACTIVE space's members, newest last_seen first
+   *  (the listObservedAgents order, filtered — the operator sees the freshest
+   *  unknown workspace first). #668: an archived space's members have moved
+   *  to the shared pool, so they appear here again. */
   unassigned: Array<{ agent: string; first_seen: string; last_seen: string }>;
+  /** #662: the edition's space limit — the page locks Create at
+   *  `cap !== null && used >= cap`, naming "N of N". `cap` is null until the
+   *  licensing release fills the seam (resolveSpacesLimit). #668: `used` is
+   *  the ACTIVE count — archived spaces do not count against the cap. */
+  limits: { spaces: { used: number; cap: number | null } };
 }
 
 /**
@@ -991,24 +1010,19 @@ export function readSpacesBlock(
   config: Record<string, unknown> | null | undefined,
 ): SpacesFleetBlock {
   const { spaces } = resolveSpaces(config);
-  // Counts per space id: one GROUP BY per table, folded through spaceOf so
-  // the shared pool (NULL/''/'standard') lands under 'standard' — a key the
-  // space list below never carries (it is not a space).
-  const countsFor = (table: "memories" | "distill_queue"): Record<string, number> => {
-    const out: Record<string, number> = {};
-    for (const row of db
-      .prepare(`SELECT privacy, COUNT(*) AS c FROM ${table} GROUP BY privacy`)
-      .all() as Array<{ privacy: string | null; c: number }>) {
-      const key = row.privacy === null || row.privacy === "" ? "standard" : row.privacy;
-      out[key] = (out[key] ?? 0) + row.c;
-    }
-    return out;
-  };
-  const memoryCounts = countsFor("memories");
-  const queuedCounts = countsFor("distill_queue");
+  // Counts per space id — the SAME assembly GET /spaces uses (spaceRowCounts:
+  // one GROUP BY per table, folded through spaceOf so the shared pool lands
+  // under 'standard', a key the space list below never carries; the memories
+  // GROUP BY also yields the lessons subset).
+  const { memory: memoryCounts, lessons: lessonCounts, queued: queuedCounts } = spaceRowCounts(db);
 
+  // #668: only ACTIVE spaces claim their members — an archived space's
+  // members are in the shared pool and show as unassigned again.
   const assigned = new Set<string>();
-  for (const s of spaces) for (const m of s.members) assigned.add(m);
+  for (const s of spaces) {
+    if (isArchivedSpace(s)) continue;
+    for (const m of s.members) assigned.add(m);
+  }
   // listObservedAgents is last_seen DESC (agent ASC tiebreak) — the filter
   // keeps that order: freshest unknown workspace first.
   const unassigned = listObservedAgents(db)
@@ -1018,11 +1032,17 @@ export function readSpacesBlock(
   return {
     spaces: spaces.map((s) => ({
       id: s.id,
+      name: s.name ?? null,
       members: s.members,
+      paths: s.paths.map((p) => p.raw),
       memoryCount: memoryCounts[s.id] ?? 0,
+      lessonCount: lessonCounts[s.id] ?? 0,
       queuedCount: queuedCounts[s.id] ?? 0,
+      archived: s.archived === true,
     })),
     unassigned,
+    // #668: the ACTIVE count — archived spaces do not count against the cap.
+    limits: { spaces: resolveSpacesLimit(activeSpaces(spaces).length) },
   };
 }
 
@@ -1306,7 +1326,7 @@ export function dashboardDataHandler(
 
 /**
  * Express adapter for GET /account — the account identity ONLY (name/org/plan
- * from config), so the /viz and /identity/ui pages can render the nav account
+ * from config), so the /viz and /dashboard pages can render the nav account
  * element without pulling the full /dashboard/data payload. Same readAccount()
  * construction as the dashboard payload — one shape, two surfaces. Also the
  * natural whoami for the future OAuth session (#292). Failures surface as a

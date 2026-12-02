@@ -44,7 +44,7 @@ Out of scope:
 
 - Self-hosted deployments where you've changed the code
 - Third-party LLM providers (report to them directly)
-- The Hicortex Pro server at `hicortex.gamaze.com` — report to
+- The service at `hicortex.gamaze.com` (the website) — report to
   security@gamaze.com but it's a separate codebase
 - The license validation API at `hicortex.gamaze.com/api/validate` — same
 

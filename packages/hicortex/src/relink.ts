@@ -53,6 +53,7 @@ import {
 } from "./consolidate.js";
 import type { EmbedFn } from "./retrieval.js";
 import { loadState, updateState } from "./state.js";
+import { resolveSpaces, archivedSpaceIds } from "./spaces.js";
 
 const HICORTEX_HOME = hicortexHome();
 
@@ -198,8 +199,17 @@ export async function runRelink(options: RelinkOptions = {}): Promise<RelinkRepo
     const preExistingPairs = loadExistingPairs(db);
     const seenPairs = new Set(preExistingPairs);
 
+    // #668: rows of ARCHIVED spaces are out of the batch scope (frozen — never
+    // a link source; and discoverLinkCandidates keeps neighbours same-space, so
+    // no live row reaches them as a target either). The set comes from the
+    // SAME config the command already read; NULL-safe as spaceOf.
+    const archivedIds = [...archivedSpaceIds(resolveSpaces(config).spaces)];
+    const archivedSql =
+      archivedIds.length > 0
+        ? ` AND COALESCE(NULLIF(privacy, ''), 'standard') NOT IN (${archivedIds.map(() => "?").join(", ")})`
+        : "";
     const batchStmt = db.prepare(
-      "SELECT rowid AS __rowid, * FROM memories WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+      `SELECT rowid AS __rowid, * FROM memories WHERE rowid > ?${archivedSql} ORDER BY rowid ASC LIMIT ?`,
     );
 
     // Lazy fallback embedder — only loaded if a memory_vectors row is missing.
@@ -213,7 +223,7 @@ export async function runRelink(options: RelinkOptions = {}): Promise<RelinkRepo
     };
 
     for (;;) {
-      const rows = batchStmt.all(cursor, batchSize) as Array<
+      const rows = batchStmt.all(cursor, ...archivedIds, batchSize) as Array<
         Record<string, unknown> & { __rowid: number }
       >;
       if (rows.length === 0) break;

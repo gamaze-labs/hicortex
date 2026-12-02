@@ -25,7 +25,7 @@ import { readNonNegativeConfig, readPositiveConfig, readStringConfig, warnIgnore
 import { DEFAULT_FIRST_RUN_LOOKBACK_DAYS, DRAIN_YIELD_PROBE_TIMEOUT_MS } from "./calibration.js";
 import { type LlmConfig } from "./llm.js";
 import { resolveLlmPair, resolveConfidentialAgents, resolveConfidentialPaths, warnIfCircleUnconfigured, spaceHoldWarnings } from "./classification.js";
-import { resolveSpaces, knownSpaceIds, unknownStoredSpaceIds } from "./spaces.js";
+import { resolveSpaces, knownSpaceIds, unknownStoredSpaceIds, archivedSpaceIds } from "./spaces.js";
 import { embed } from "./embedder.js";
 import * as storage from "./storage.js";
 import { runConsolidation, resolveNightlyLlmCallBudget, resolveMemorySoftCap, stageMemoryCapEviction, shouldThrottleTokens, isStaleTokenPeriod, warnUnmeteredTokensRun } from "./consolidate.js";
@@ -881,6 +881,10 @@ export async function runNightly(options: {
         spaceClients,
         spaceConfigs,
         knownSpaces,
+        // #668: an ARCHIVED space's queued items hold (never distilled on any
+        // model) until it is unarchived — derived from the SAME resolved list
+        // the clients above were built from.
+        archivedSpaces: archivedSpaceIds(spaceRes.spaces),
       });
       // #5 metering, same as the daemon's sync path: record tokens against
       // the monthly budget (incl. a failed item's partial usage) and fold

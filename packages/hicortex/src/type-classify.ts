@@ -39,6 +39,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { initDb, resolveDbPath } from "./db.js";
 import { loadState, updateState } from "./state.js";
+import { resolveSpaces, archivedSpaceIds } from "./spaces.js";
 import {
   LlmClient,
 } from "./llm.js";
@@ -303,12 +304,20 @@ export async function runClassifyTypes(
     // replies "learnings". The scope exclusion is therefore the real guard;
     // parseTypeReply's "learnings" rejection is a backstop, not the primary
     // defence.)
+    // #668: rows of ARCHIVED spaces are out of scope (frozen — never
+    // re-typed); the predicate trails scopeSql so its params sit right before
+    // the LIMIT argument. Set from the SAME config the command already read.
+    const archivedIds = [...archivedSpaceIds(resolveSpaces(config ?? null).spaces)];
+    const archivedSql =
+      archivedIds.length > 0
+        ? ` AND COALESCE(NULLIF(privacy, ''), 'standard') NOT IN (${archivedIds.map(() => "?").join(", ")})`
+        : "";
     const scopeSql = all
       ? "rowid > ? AND (memory_type IS NULL OR memory_type != 'learnings')"
       : "rowid > ? AND memory_type = 'experience'";
     const batchStmt = db.prepare(
       `SELECT rowid AS __rowid, id, content, memory_type, privacy FROM memories
-       WHERE ${scopeSql} ORDER BY rowid ASC LIMIT ?`,
+       WHERE ${scopeSql}${archivedSql} ORDER BY rowid ASC LIMIT ?`,
     );
 
     // Set true when the classifier returns null (infra error): finish the
@@ -317,7 +326,7 @@ export async function runClassifyTypes(
     let infraAbort = false;
 
     for (;;) {
-      const params = [cursor, batchSize];
+      const params = [cursor, ...archivedIds, batchSize];
       const rows = batchStmt.all(...params) as Array<{
         __rowid: number;
         id: string;

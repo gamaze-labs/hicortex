@@ -214,7 +214,7 @@ Respond with a JSON array. Empty array [] is a valid response.`;
  * the model pattern-matching a bookkeeping-heavy OPENING to the ephemera gate
  * and abandoning the whole segment. Companion visibility net (warning on
  * large empty results) lives in distiller.ts; the release-gate harness is
- * scripts/distill-ab-check/.
+ * the distillation A/B checker.
  */
 export function distillation(
   projectName: string,

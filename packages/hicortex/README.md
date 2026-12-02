@@ -1,10 +1,10 @@
 # @gamaze/hicortex — Shared Fleet Memory for AI Agents
 
-<img src="https://raw.githubusercontent.com/gamaze-labs/hicortex/main/docs/dashboard-composition.png" alt="Hicortex dashboard — live screenshot: memory-type composition (episodes / lessons / facts / decisions)" width="800">
+<img src="https://raw.githubusercontent.com/gamaze-labs/hicortex/main/docs/dashboard-composition.png" alt="Hicortex dashboard — live screenshot: memory-type composition" width="800">
 
 **Many agents. One shared memory. Wisdom compounds.**
 
-Hicortex is shared long-term memory for AI agents. Install once, and every agent you run — Claude Code, Hermes, OpenClaw, Pi, OpenCode, any MCP client — draws on one memory: sessions are captured automatically, distilled into knowledge, decisions and learnings overnight, and a compact recall index is pushed into each prompt in every supported coding agent. What one agent learns, the whole fleet knows.
+Hicortex is shared long-term memory for AI agents. Install once, and every agent you run — Claude Code, Hermes, OpenClaw, Pi, OpenCode, any MCP client — draws on one memory: sessions are captured automatically, distilled into knowledge, decisions and learnings overnight, and a compact recall index is pushed into each prompt in every supported coding agent. What one agent learns, the whole fleet knows. A **console** shows the whole fleet — agents, analytics, the memory brain and its map — and **spaces** keep each team's or client's memories private beside the shared pool.
 
 **Install — one command, ~2 minutes:** `npx @gamaze/hicortex init`
 
@@ -22,6 +22,10 @@ Detects available LLM candidates (Ollama models, Claude CLI, API keys from env/H
 
 Init also scaffolds five editable default [memory domains](#memory-domains--tags) (Work, Personal, People, Health, Finance) in `~/.hicortex/config.json`. Domain classification activates automatically once an LLM is configured — no extra setup.
 
+### Install — with your agent
+
+Prefer not to drive the terminal yourself? Paste one prompt to your AI agent and answer its questions in the conversation. The agent runs `init plan` (read-only — what the installer found and the questions it asks), relays the questions one at a time, and installs with `init apply --answers <file>`; `hicortex doctor` then proves the install works. Nothing is chosen on your behalf, and secrets never touch a command line. Step-by-step instructions for the agent: [Installing Hicortex with your agent](https://github.com/gamaze-labs/hicortex/blob/main/docs/agent-install.md).
+
 ## Install — Client Mode (multi-client)
 
 ```bash
@@ -29,6 +33,8 @@ npx @gamaze/hicortex init --server https://your-server.example.com
 ```
 
 Connects to a remote Hicortex server. No local database or local LLM needed. The nightly job denoises sessions locally (no LLM — just strips tool noise), then POSTs the denoised text to the server. The server distills, embeds, and stores. Raw session content never leaves the machine.
+
+If the server asks for its access token (it will, from any other machine — only localhost connects without one), init prompts for it in the terminal. From a script or an agent, pass it with `init --server <url> --token-file <path>` or `--token-stdin` instead; there is deliberately no `--token <value>` argument, because command lines leak into shell history and process lists. The token is shown by `hicortex status` on the server machine.
 
 ## Install — Hermes
 
@@ -82,19 +88,30 @@ Bare top-level keys (`"serverUrl": …` at the root of `openclaw.json`) still wo
 ## Requirements
 
 - Node.js 20+
-- **Server mode:** LLM required — Ollama 9b+ (recommended), Claude CLI, or API key (Anthropic, OpenAI, etc.). ~500MB disk for database + embedding model.
+- **Server mode:** LLM required — Ollama 7B+ (recommended), Claude CLI, or API key (Anthropic, OpenAI, etc.). ~500MB disk for database + embedding model.
 - **Client mode:** No local LLM needed. Node.js 20+ and network access to the server are sufficient.
 - **OC plugin:** Requires a running Hicortex server. No local LLM, database, or embedder in the plugin itself.
+- **opencode plugin:** needs opencode 2.x (the plugin speaks the 2.x API; opencode 1.x no longer loads it). A detected 1.x binary makes `init` skip the copy and say so — 1.x installs stay on `@gamaze/hicortex` ≤ 0.28.x.
 
 ## What Happens Automatically
 
 | When | What | How |
 |------|------|-----|
 | Agent start | Standing identity (`## Identity`) + recent lessons fetched fresh and injected | CC SessionStart hook (calls `hicortex learnings-identity`; `lessons-context` kept as an alias so existing installed hooks don't break) / Hermes plugin `system_prompt_block` / OC `before_agent_start` hook |
-| Every prompt (0.14) | A compact **recall index** of relevant memories is injected — one line per memory; the agent lazy-loads full content with `hicortex_get` only when needed | All five harnesses call server `POST /recall-index` per turn: CC UserPromptSubmit hook (`hicortex recall-hook`), Hermes plugin `prefetch` (0.7.0; falls back to `/search` injection against a pre-0.14 server), OC `before_agent_start` hook (fires per inbound message), Pi extension `before_agent_start` (0.20), opencode plugin messages-transform hook (0.21). Turn-based dedup per session; resets on new session/compaction. Fail-soft. Harness plumbing (task-notifications, command envelopes) is skipped deterministically at BOTH the hook and the server — a wrapper carrying real prose still recalls on the full text |
+| Every prompt (0.14) | A compact **recall index** of relevant memories is injected — one line per memory; the agent lazy-loads full content with `hicortex_get` only when needed | All five harnesses call server `POST /recall-index` per turn: CC UserPromptSubmit hook (`hicortex recall-hook`), Hermes plugin `prefetch` (0.7.0; falls back to `/search` injection against a pre-0.14 server), OC `before_agent_start` hook (fires per inbound message), Pi extension `before_agent_start` (0.20), opencode plugin request hook (plugin since 0.21; the 2.x hook since 0.29.3). Turn-based dedup per session; resets on new session/compaction. Fail-soft. Harness plumbing (task-notifications, command envelopes) is skipped deterministically at BOTH the hook and the server — a wrapper carrying real prose still recalls on the full text |
 | Nightly | Denoise sessions → POST /distill → server distills + embeds + stores → consolidate (score, reflect, link, decay) | Automatic pipeline — no manual steps. Volatile status entries (GitHub ticket states, version bumps, commit/push states) are dropped at a deterministic entry gate beside the substance gate — every drop rides the `/distill` response's `dropped` audit trail; decision/policy wording ("switched from X to Y", "never relicense…") always escapes the gate |
 
-**Exposure vs use (0.14):** appearing in the recall index only marks a memory as *shown* (it stops decaying while topically active); fetching it with `hicortex_get` marks it as *used* (durable strengthening). Memory importance is driven by what agents actually use, not by what was pushed at them.
+**Exposure vs use (0.14):** appearing in the recall index only marks a memory as *shown* — exposure only, the decay clock never refreshes on listing; fetching it with `hicortex_get` marks it as *used* (durable strengthening). Memory importance is driven by what agents actually use, not by what was pushed at them.
+
+## Spaces (0.28)
+
+Beside the shared pool, a server can hold any number of **private memory pools** — a space each for a team, a client, a project. This is the single confidential circle of earlier releases generalized. A space is one entry in the `spaces` map of `~/.hicortex/config.json`: a member list (agent ids), optional workspace-path patterns, an optional per-space model, and an optional privacy line for reflection. An install that configures nothing stays exactly as before; an existing confidential-circle install materializes a pre-configured `confidential` space.
+
+- **Capture** stamps every delivery with one space — path patterns first, then member lists in config order, then the confidential-marker arm; no match → shared.
+- **Reads** resolve the requester's `agent` id on the server: an agent sees the shared pool plus the spaces it belongs to, nothing else. Other spaces' rows are omitted from lists and answer 404 on fetch; MCP tools (which carry no requester identity) stay shared-only — the tools that change or delete a memory too, a memory outside the shared pool answering exactly as an unknown id. The wire never carries a space list — visibility is server-side state, never client-declared.
+- **Nightly consolidation** is space-pure: scoring, reflection, linking, dedup and queue drainage never mix two spaces, and each space's model is its own explicit config — the main model never touches non-shared text.
+- **Archive** freezes a space without deleting it: its memories stay exactly as they are but are invisible to every agent, it takes no part in consolidation, claims nothing on intake, and does not count against the space limit; **unarchive** restores everything. Delete stays the deliberate end state — move the memories to the shared pool, or delete them; both take a backup first.
+- **Manage** from the console's Spaces drawer or the CLI: `hicortex space list | create | edit | rename | delete | archive | unarchive | assign | unassign`, and `hicortex space <name>` inside a workspace assigns that workspace in one command. Every change applies live, no restart; the same API serves both — `GET /spaces`, `PUT /spaces/assign`, `PUT /spaces/unassign`, plus the lifecycle routes behind the CLI (`POST /spaces`, `PATCH /spaces/:id`, `POST /spaces/:id/rename`, `POST /spaces/:id/archive`, `POST /spaces/:id/unarchive`, `DELETE /spaces/:id`). Membership is per agent, never per harness — the same agent gets the same access in every tool it runs in.
 
 ## Memory Domains & Tags
 
@@ -130,7 +147,7 @@ npx @gamaze/hicortex classify-domains --all        # reclassify every memory
 npx @gamaze/hicortex classify-domains --batch 100  # memories per batch (default: 200)
 npx @gamaze/hicortex classify-domains --reset      # restart from the beginning (ignore saved cursor)
 
-# Reclassify memory types (episode/fact/decision) — fixes the 98%-episode default
+# Reclassify memory types (experience/knowledge/decisions) — fixes the 98%-episode default
 npx @gamaze/hicortex classify-types                # reclassify all episodes (default scope)
 npx @gamaze/hicortex classify-types --all          # reclassify every memory
 npx @gamaze/hicortex classify-types --batch 100    # memories per batch (default: 200)
@@ -152,7 +169,7 @@ The run is resumable — interrupt it any time and it continues where it stopped
 - **hicortex_search** — Search shared long-term memory (all agents, all sessions)
 - **hicortex_get** — Fetch ONE memory's full content by id — lazy-load from the recall index or search results; fetching marks the memory as used
 - **hicortex_recent** — Get recent memories, optionally filtered by project
-- **hicortex_ingest** — Store a new memory in long-term storage (explicitly requested learnings only — capture is otherwise automatic)
+- **hicortex_ingest** — Store a new memory in long-term storage (explicitly requested learnings only — capture is otherwise automatic). Optional `corrects`/`supersedes` mark an existing memory as corrected or superseded at write time (deterministic, no LLM)
 - **hicortex_learnings** — Get actionable Learnings — auto-generated insights about mistakes to avoid
 - **hicortex_lessons** — Alias for `hicortex_learnings`
 - **hicortex_index** — Get the knowledge domain index — what topics and projects are stored in memory, grouped by domain
@@ -178,12 +195,23 @@ The command speaks MCP over stdin/stdout and bridges to the Hicortex daemon — 
 
 With no server running, a local one is started automatically (detached; it keeps running after the MCP client exits — the same persistent daemon `init` installs). Registry/stdio configs (Claude Desktop, Cursor, etc.) point at the command above.
 
+## Console (0.29)
+
+The server ships with a web console — the dashboard at `http://<server>:8787/` (it redirects to `/dashboard`). It is token-gated like every data endpoint: the login card asks for the install's token, which `hicortex status` shows on the server machine (a self-hosted install lets localhost connections through without it). Four quadrants, one screen:
+
+- **Agents** — one table of every agent the server has observed, flat or grouped by space or by machine, with sortable columns, per-row space badges (assign from a popover, unassign behind a confirm), and capture presence per agent (ok / lag / stale / paused) with capture-pause behind the section gear.
+- **Analytics** — the pipeline strip (distill-queue depth, last nightly run, consolidation outcome), token / session / memory tiles with half-window deltas, a 30-night token chart, the nightly-budget usage, and memories by topic.
+- **Brain** — the memory-precision card (per-metric health against the echoed thresholds, trend chips), the contested chip and its verdict drawer, model and corpus readouts.
+- **Brain map** — the memory field with its domain legend and a replay timeline; one click opens the full-screen graph at `/viz`.
+
+Two drawers edit the standing layers live, no restart: **Customization** (the account menu — your personal sections and the global rules; click an agent in the Agents list for that agent's standing instruction; a per-agent edit cannot silently shadow the global rules — the server refuses with an explanation) and **Spaces** (see above). Every write applies on the server at once.
+
 ## Identity Layer
 
 Beyond auto-distilled memories and lessons, Hicortex holds a **hand-edited identity layer** — standing "who you are + how to work" Markdown injected into every session at start. Unlike memories, it is **never distilled, scored, or decayed**: what you write stays verbatim until you change it.
 
-- **Storage:** plain files on the server at `~/.hicortex/identity/*.md` — one file per section (recommended starter sections `user.md` + `rules.md`, which you create — nothing is pre-populated; add more by dropping in a file). It lives outside the memories table; consolidation never touches it.
-- **Edit:** the web editor at `http://localhost:8787/identity/ui` (one tab per section, Save), or the CLI `hicortex identity show [name]` / `hicortex identity edit <name>`.
+- **Storage:** plain files on the server at `~/.hicortex/identity/*.md` — one file per section (standard sections `user.md` and `rules.md`, which you create — nothing is pre-populated; the per-agent standard section is `agent_identity.md` under `identity/agents/<id>/`; custom-named files still serve for backward compatibility). It lives outside the memories table; consolidation never touches it.
+- **Edit:** the Customization drawer in the dashboard (`http://localhost:8787/dashboard`, account menu → Customization), or the CLI `hicortex identity show [name]` / `hicortex identity edit <name>`.
 - **Delivery:** injected into the harnesses listed in `identityClients` (default `["cc"]`; `"all"` or any subset of `cc`/`hermes`/`oc`/`pi`/`opencode` — CC/Hermes/OpenClaw since 0.13, Pi since 0.20, opencode since 0.21).
 - **Deletion** is filesystem-only — remove the file on the server (as the daemon user).
 
@@ -198,7 +226,7 @@ One server serves a fleet of distinct-persona agents. Each agent can have its **
 - **Agent id:** Hermes and OC scope per profile/agent automatically. **CC is global by default** — it sends no `?agent=`, so all your CC machines share one global identity (one user = one identity across machines). `agentName` is an explicit opt-in: set it with `init --agent-name <name>` and CC will send `?agent=<config.agentName>`; clear it with `init --agent-name ""` to return to global. The id is on the same strict allowlist as section names (it becomes a path). Shown by `hicortex status` (or `(not set — global identity)` when unset).
 - **Storage:** per-agent sections live at `~/.hicortex/identity/agents/<id>/*.md`; the global reader never descends into `agents/`.
 - **Config:** `identityAgents` maps agent id → mode; a dropped-in `agents/<id>/` dir alone means `override` with no config. Editing `identityAgents` needs a daemon restart; dropping in a dir takes effect immediately.
-- **Edit:** the web editor's scope selector (`Global` | `<agent>`; inherited sections shown dimmed), or `hicortex identity show|edit --agent <id>`.
+- **Edit:** the console's Customization drawer — the global rules under the account menu, a per-agent standing instruction by clicking the agent in the Agents list (the standalone editor page was removed in 0.29.5) — or `hicortex identity show|edit --agent <id>`.
 - **Backward compatible:** no `?agent=` and no `identityAgents`/`agents/` dir → every agent gets the global set.
 
 ## CLI Commands
@@ -208,17 +236,40 @@ npx @gamaze/hicortex server                    # Start MCP server (port 8787)
 npx @gamaze/hicortex mcp                       # Speak MCP over stdio (bridge to the local daemon or HICORTEX_SERVER_URL)
 npx @gamaze/hicortex init                      # Set up server mode
 npx @gamaze/hicortex init --server <url>       # Set up client mode
+npx @gamaze/hicortex init --clients <list>     # Only these harnesses: claude-code, hermes, pi, opencode, openclaw
+                                               # (default: every detected harness + Claude Code)
+npx @gamaze/hicortex init plan                 # Read-only: what an install finds, the questions it asks with their
+                                               # options, and the answers-file format — for an agent driving the install
+npx @gamaze/hicortex init apply --answers <f>  # Install from the answers file (secrets only in the file; exit 2 = an
+                                               # answer is open, 1 = the install ran and something failed)
+npx @gamaze/hicortex doctor                    # Prove the install works: server reachable, model answering, nightly
+                                               # scheduled, harnesses connected (exit 0 healthy / 2 degraded / 1 broken)
+npx @gamaze/hicortex --version                 # Print the package version
 npx @gamaze/hicortex nightly                   # Run distill + consolidate (full nightly)
 npx @gamaze/hicortex nightly --capture-only    # Capture only, skip consolidation (safe for sub-daily runs)
+npx @gamaze/hicortex nightly --consolidate-only  # Consolidate only, skip capture
 npx @gamaze/hicortex nightly --evict-only      # Memory-cap eviction only — pure DB, no capture, no LLM (idempotent; honors --dry-run)
 npx @gamaze/hicortex nightly --dry-run         # Preview without changes
+npx @gamaze/hicortex nightly --status          # Nightly pipeline health check
 npx @gamaze/hicortex nightly --recapture-window <days>  # Discover sessions older than the watermark (first run defaults to the last 7 days — this widens)
 npx @gamaze/hicortex classify-domains          # Backfill domain tags over the corpus (see Memory Domains & Tags)
-npx @gamaze/hicortex classify-types            # Reclassify memory types (episode/fact/decision)
+npx @gamaze/hicortex classify-types            # Reclassify memory types (experience/knowledge/decisions)
 npx @gamaze/hicortex dedup                     # Preview near-duplicate memory clusters (dry run, no changes)
 npx @gamaze/hicortex dedup --apply             # Merge near-duplicate clusters (backs up the DB first)
+npx @gamaze/hicortex relink                    # Resumable link-discovery pass over the whole corpus (dry run by default)
+npx @gamaze/hicortex reconcile-projects        # Canonicalize stored project labels to the case fold + projectAliases (dry run by default)
 npx @gamaze/hicortex sweep-volatile            # Preview volatile GitHub-status/version rows the gate would retire (dry run)
 npx @gamaze/hicortex sweep-volatile --apply    # Retire them via absorb (backs up the DB first; audit trail; never deletes)
+npx @gamaze/hicortex history <memory-id>       # Show a memory's rewrite history; --rollback <row> undoes one rewrite
+npx @gamaze/hicortex backfill-spaces           # Stamp history by space membership/paths (alias backfill-privacy; dry run by default)
+npx @gamaze/hicortex space list                 # Spaces: members, counts, and the agents assigned to none (see Spaces)
+npx @gamaze/hicortex space create <id> --name <n>   # Create a space (optional --members a,b --paths p1,p2 --privacy-line <s>; live, no restart)
+npx @gamaze/hicortex space edit|rename|archive|unarchive <id> …   # Manage a space (archive freezes it, unarchive restores)
+npx @gamaze/hicortex space delete <id> --move|--delete   # Delete a space: memories to the shared pool, or removed (backup first)
+npx @gamaze/hicortex space assign|unassign <agent> <space>      # Membership per agent (live)
+npx @gamaze/hicortex space <name>               # Inside a workspace: assign this workspace to <name> in one command
+npx @gamaze/hicortex confidential [path]        # Mark a workspace folder confidential (one-command marker key)
+npx @gamaze/hicortex purge-test-memories [--apply --confirm <token>]   # Internal maintenance: remove memories left by scheduled test runs (dry run by default)
 npx @gamaze/hicortex identity show [name]       # Print the standing identity layer (see Identity Layer)
 npx @gamaze/hicortex identity edit <name>       # Edit an identity section in $EDITOR
 npx @gamaze/hicortex identity show --agent <id> # Show a specific agent's resolved identity (0.13)
@@ -268,7 +319,7 @@ Config at `~/.hicortex/config.json`. Created by `init`. Key options:
 | `llmProbeTtlMs` | How long the daemon caches a `/distill` probe outcome (default 300000 = 5 min). A healthy capture cadence pays at most one probe per window; a dead endpoint turns into fast cached 503s instead of every request paying the probe timeout. |
 | `llmSingleFlight` | **Serialized LLM calls — default `true`.** At most ONE request in flight per endpoint at any moment, across every process (the daemon distilling concurrent captures, the nightly consolidating, CLI backfills take turns via a per-endpoint lock file). One Hicortex server is several callers at once, and local single-user model servers (a Mac mini or laptop serving one big-context model) can stall or crash — taking the machine with them — under two concurrent large requests. Queued calls wait their turn; batches run back-to-back. **Set `false` if your endpoint is a beefy multi-tenant service that parallelizes well and you want faster consolidation** — you opt into responsibility for the endpoint's concurrency safety. |
 | `authToken` | Bearer token for endpoint auth. Generated on first `init` in server mode. Find the active token with `hicortex status` or in `~/.hicortex/config.json`. |
-| `corsAllowedOrigins` | Browser origins allowed to read cross-origin responses, e.g. `["https://ui.example.com"]`. **Empty by default** — the server sends no `Access-Control-Allow-Origin` and never `Allow-Credentials`, so no external web page can read its data. The bundled `/viz` and `/identity/ui` pages are same-origin and need no entry. |
+| `corsAllowedOrigins` | Browser origins allowed to read cross-origin responses, e.g. `["https://ui.example.com"]`. **Empty by default** — the server sends no `Access-Control-Allow-Origin` and never `Allow-Credentials`, so no external web page can read its data. The bundled `/viz` and `/dashboard` pages are same-origin and need no entry. |
 | `licenseKey` | Commercial license key (optional; for display in `hicortex status`) |
 | `backupRetention` | How many of the newest backup artifacts (`hicortex-*.tar.gz`) the backup dir keeps after each successful write (default: 7; `0` keeps all). See [Backups](#backups) |
 | _env_ `HICORTEX_DISTILL_BODY_LIMIT_MB` | Environment override for the `/distill` body limit — **wins over the `distillBodyLimitMb` config key in every mode** (that is the point: a deployment operator pins it so tenant-writable config cannot raise it). Unset = config/default applies. |
@@ -279,8 +330,8 @@ Config at `~/.hicortex/config.json`. Created by `init`. Key options:
 | `identityClients` | Which harnesses inject the [identity layer](#identity-layer) at session start (default `["cc"]`; `"all"` or any subset of `cc`/`hermes`/`oc`/`pi`/`opencode`) |
 | `identityAgents` | Per-agent identity modes (0.13): `{ "<id>": "override" \| "global" \| "off" }`. Absent + no `agents/<id>/` dir → every agent gets the global set. Boot-time (restart to apply) — see [Per-agent identity](#per-agent-identity-013) |
 | `agentName` | This install's configured identity name, reported by `hicortex status` (#600: no longer sent on the wire — the hooks identify by the workspace folder basename instead; see `confidentialAgents`). **Unset by default** (CC shares the global identity). Explicit opt-in via `init --agent-name <name>`; `init --agent-name ""` clears it. An empty/whitespace value equals unset |
-| `confidentialAgents` | The **confidential circle** roster (#332): agent ids (same sanitized namespace as `identityAgents`/`?agent=`; `"finance-bot"`, not `"hermes/finance-bot"` — the first `<harness>/` segment is stripped when matching captures). Captures from rostered agents are stamped `confidential` at intake, server-derived (client-declared privacy is ignored); only rostered agents — sending their id as the optional `agent` param on `/recall-index`, `/search`, `/recent`, `/memory`, `/learnings`, `/graph` — see those memories (absent/unknown agent = omitted, single fetch 404). Members see both pools. **Reads need an identifying client:** Hermes plugin 0.7.11+ sends its profile id (plugin installs are pinned at install — update if older); CC/Pi/opencode identify by the workspace folder NAME — roster the folder's basename (sessions under `~/Agents/nano/` are the agent `nano`; npx clients auto-update, the copied Pi/opencode extension files need a re-`init` or manual copy); OpenClaw sends no id (non-member reads). Older client versions are safe — fail-closed, standard pool only — they simply appear anonymous. **Empty by default = no circle, zero change.** Boot-time (restart to apply); `hicortex backfill-privacy` (dry run by default) stamps history by source agent |
-| `confidentialPaths` | Workspace-path patterns for the confidential circle (#609) — the **advanced** arm for the two jobs a local marker cannot do: retroactive backfill (with `hicortex backfill-privacy`) and central fleet management (one config edit covers every machine, no command to run). A capture made in a matching folder is stamped `confidential` at intake **regardless of agent id** (Claude Code agent ids are folder-derived generics — the roster alone misses a sensitive folder captured by an unrostered id). Entries are absolute paths in three forms — exact (`/home/me/finance`), `*` as a full segment (`/home/*/finance`), trailing `/**` subtree *including* the prefix itself (`/home/me/**`) — plus a leading `~/` that matches any user's home structurally (`/home/<user>/…` or `/Users/<user>/…`, so one entry covers a multi-OS fleet). Separators normalize to `/` and comparison is case-insensitive (over-match is the safe direction); invalid entries (relative, `**` mid-path) are dropped at boot with a warning naming them. Every nightly delivery carries the session's workspace path (`workspace_path`) plus the relayed workspace-marker content (`client_marker`, see `confidentialMarkerKey` below), and the path is stored on the row — so `hicortex backfill-privacy` reports and stamps history **per pattern** too (rows stored before the column exists have no path and are never path-matched). Prefer marking a folder right where you are? `hicortex confidential` (optionally `[path]`, `--off` to unmark) writes a local `.hicortex-confidential` marker carrying the server's `confidentialMarkerKey` — and provisions that key itself (see the next row); the nightly relays the marker's content and the server validates it. Add the folder here to backfill its history. **Empty by default = zero change.** Boot-time (restart to apply) |
+| `confidentialAgents` | The **confidential circle** roster (#332): agent ids (same sanitized namespace as `identityAgents`/`?agent=`; `"finance-bot"`, not `"hermes/finance-bot"` — the first `<harness>/` segment is stripped when matching captures). Captures from rostered agents are stamped `confidential` at intake, server-derived (client-declared privacy is ignored); only rostered agents — sending their id as the optional `agent` param on `/recall-index`, `/search`, `/recent`, `/memory`, `/learnings`, `/graph` — see those memories (absent/unknown agent = omitted, single fetch 404). Members see both pools. **Reads need an identifying client:** Hermes plugin 0.7.11+ sends its profile id (plugin installs are pinned at install — update if older); CC/Pi/opencode identify by the workspace folder NAME — roster the folder's basename (sessions under `~/Agents/research/` are the agent `research`; npx clients auto-update, the copied Pi/opencode extension files need a re-`init` or manual copy); OpenClaw sends no id (non-member reads). Older client versions are safe — fail-closed, standard pool only — they simply appear anonymous. **Empty by default = no circle, zero change.** Boot-time (restart to apply); `hicortex backfill-spaces` (alias `backfill-privacy`; dry run by default) stamps history by source agent. Space membership follows the same rule — it is assigned to the agent (its workspace folder), not the harness, and applies in every harness the agent runs in, because people run the same agent from the same folder in different harnesses and access must follow the agent |
+| `confidentialPaths` | Workspace-path patterns for the confidential circle (#609) — the **advanced** arm for the two jobs a local marker cannot do: retroactive backfill (with `hicortex backfill-spaces`) and central fleet management (one config edit covers every machine, no command to run). A capture made in a matching folder is stamped `confidential` at intake **regardless of agent id** (Claude Code agent ids are folder-derived generics — the roster alone misses a sensitive folder captured by an unrostered id). Entries are absolute paths in three forms — exact (`/home/me/finance`), `*` as a full segment (`/home/*/finance`), trailing `/**` subtree *including* the prefix itself (`/home/me/**`) — plus a leading `~/` that matches any user's home structurally (`/home/<user>/…` or `/Users/<user>/…`, so one entry covers a multi-OS fleet). Separators normalize to `/` and comparison is case-insensitive (over-match is the safe direction); invalid entries (relative, `**` mid-path) are dropped at boot with a warning naming them. Every nightly delivery carries the session's workspace path (`workspace_path`) plus the relayed workspace-marker content (`client_marker`, see `confidentialMarkerKey` below), and the path is stored on the row — so `hicortex backfill-spaces` reports and stamps history **per pattern** too (rows stored before the column exists have no path and are never path-matched). Prefer marking a folder right where you are? `hicortex confidential` (optionally `[path]`, `--off` to unmark) writes a local `.hicortex-confidential` marker carrying the server's `confidentialMarkerKey` — and provisions that key itself (see the next row); the nightly relays the marker's content and the server validates it. Add the folder here to backfill its history. **Empty by default = zero change.** Boot-time (restart to apply) |
 | `confidentialMarkerKey` | The owner-set key a workspace marker must carry (#614): `hicortex confidential` writes it into the `.hicortex-confidential` marker file (single line), the nightly relays that content as `client_marker`, and the server stamps `confidential` only when the content **matches this key** — compared timing-safe, server-side, at intake. This closes the client-writable classification channel: the pre-#614 empty marker (and the `client_confidential` boolean) let any capture client mark its own deliveries confidential, and a client sending `client_confidential: true` without valid marker content is now ignored. **Provisioned by that very command (#616) — no manual key mirroring**: on a machine with no local key the command fetches the server's existing key, or generates one and registers it there (`GET`/`PUT /confidential/marker-key`, token-gated), then caches it in this machine's `~/.hicortex/config.json` for offline reuse; `confidential --key <value>` rotates (the server applies the new key to the next delivery, no restart; markers carrying a previous key then stamp standard). An env or config key already on the machine is used as-is, no server contact; the command refuses when no key exists AND no server is reachable. **Absent/blank (default) = markers are INERT, fail-closed both directions** — marker-carrying deliveries stamp standard, and a boot note names the key when the circle is otherwise active. Operators can still set it by hand: config (restart to apply) or the env mirror `HICORTEX_CONFIDENTIAL_MARKER_KEY`, which overrides config — and while that env is set on the server, rotation PUTs answer `409` instead of shadow-writing |
 | `llmConfidentialBaseUrl` | The confidential model's endpoint (#332). With `llmConfidentialApiKey` (both required; `llmConfidentialModel` optional; `llmConfidentialProvider` selects the dialect like `llmProvider`), a second model handles **every** LLM touch of confidential text — distillation, importance scoring, reflection, contradiction checks, domain classification, reconsolidation verdicts. Env mirrors: `HICORTEX_LLM_CONFIDENTIAL_BASE_URL`/`_API_KEY`/`_MODEL` |
 | `llmConfidentialApiKey` | The confidential model's API key (see `llmConfidentialBaseUrl`). **When the circle is active but this pair is unset, confidential work HOLDS**: queued deliveries stay in the distill inbox (standard deliveries keep draining) and sync-mode deliveries answer 503 — nothing confidential ever touches the main model, and a loud boot warning names the exposure |
@@ -310,16 +361,24 @@ Full docs: [hicortex.gamaze.com/docs/configuration.html](https://hicortex.gamaze
 
 | Endpoint | Method | Auth | Description |
 |----------|--------|------|-------------|
-| `/health` | GET | No | Server status, memory count, version |
-| `/distill` | POST | Yes | Canonical capture endpoint (0.9.0+). Accepts denoised session text (`text` string or `messages` array), distills server-side, stores. Used by both server-mode and client-mode nightly jobs. |
+| `/health` | GET | No | Public liveness probe — `{status:"ok"}` only, no data |
+| `/health/detail` | GET | Yes | Operator diagnostics: version, memory/link counts, DB size, model label, distill-inbox depth |
+| `/distill` | POST | Yes | Canonical capture endpoint (0.9.0+). Accepts denoised session text (`text` string or `messages` array); by default the redacted segment is queued (201 `queued:true`, no LLM at delivery) and the nightly drain distills it. Used by both server-mode and client-mode nightly jobs. |
 | `/search` | GET | Yes | Semantic memory search |
 | `/recall-index` | POST | Yes | Pushed recall index (0.14): `{session_id, prompt}` → compact one-line-per-memory block (or `null`); `{session_id, reset: true}` clears the session's dedup state. Appearing in the index marks memories *shown*, never *used* |
 | `/memory` | GET | Yes | Fetch one memory by `?id=` (0.14). Marks it as used (strengthens) — the lazy-load counterpart of `/recall-index`. Response includes a server-rendered `citation` (id, date, origin agent) — agents are instructed to cite memories that shape their answers, so memory influence is always visible to the user (0.14.1) |
 | `/recent` | GET | Yes | Recent memories, queryless recall (renamed from `/context` in 0.12) |
-| `/identity` | GET / PUT | Yes | Standing [identity layer](#identity-layer): read all sections / partial-upsert named sections. `?agent=<id>` selects a [per-agent scope](#per-agent-identity-013) (server resolves override/global/off + merge); invalid id → 400. Recall-style query params on GET → 400 (use `/recent`). (`/context` remains as a backcompat alias.) |
-| `/identity/ui` | GET | No* | Web editor for the identity layer (shell served without auth, like `/viz`; data via `/identity`) |
+| `/identity` | GET / PUT | Yes | Standing [identity layer](#identity-layer): read all sections / partial-upsert named sections. `?agent=<id>` selects a [per-agent scope](#per-agent-identity-013) (server resolves override/global/off + merge); invalid id → 400. Recall-style query params on GET → 400 (use `/recent`). (`/context` remains as a backcompat alias.) The web edit surface is the dashboard's Customization drawer (`/dashboard`). |
 | `/learnings` | GET | Yes | Learnings + memory index (used by CC SessionStart hook). `/lessons` is a backcompat alias for the same handler |
 | `/ingest` | POST | Yes | Legacy: accept a single pre-distilled memory from older clients |
+| `/update` / `/delete` | POST | Yes | Update a memory (re-embeds on content change) / permanently delete one and its links |
+| `/enrich` | POST | Yes | Corroborate a memory — bumps corroboration + base strength (never the recall use/exposure counters) |
+| `/index` | GET | Yes | Knowledge domain index |
+| `/graph` | GET | Yes | Graph queries: `op=neighbors\|hubs\|path\|export` |
+| `/spaces` + `/spaces/*` | GET/PUT/POST/PATCH/DELETE | Yes | Spaces admin API behind the console's Spaces drawer and `hicortex space` (see [Spaces](#spaces-028)) |
+| `/viz` | GET | Shell only | The knowledge-graph page; its data comes from bearer-only `/graph` |
+| `/dashboard` | GET | Shell only | The web console; its data comes from bearer-only `/dashboard/data` and friends |
+| `/account` | GET | Yes | Display identity for the console nav (name/org/plan from config) |
 | `/sse` | GET | Yes | MCP SSE stream for agent connections |
 | `/messages` | POST | Yes | MCP message endpoint |
 
@@ -360,11 +419,11 @@ LLM selection is **user-controlled**: `npx @gamaze/hicortex init` detects candid
 |--------|-----------|-------|
 | Ollama (local) | `llmBackend: "ollama"` | Set by init; no API key needed |
 | Claude CLI | `llmBackend: "claude-cli"` | Uses CC subscription; no API key needed |
-| Custom provider | `llmBaseUrl` + `llmApiKey` | Any OpenAI-compatible endpoint |
+| Custom provider | `llmBaseUrl` + `llmApiKey` | Any OpenAI-compatible endpoint. **Keyless local endpoints (LM Studio, llama.cpp, an MLX server) still need a non-empty `llmApiKey`** — the pair is what selects this method, so set any placeholder, e.g. `"llmApiKey": "local"`; it is sent as the bearer and ignored by the server |
 | Azure OpenAI (AI Foundry) | `llmProvider: "azure"` + `llmBaseUrl` + `llmApiKey` (+ `llmModel`) | The OpenAI-compatible path with the Azure dialect: requests carry `max_completion_tokens` (Azure 400s on `max_tokens`) and Bearer auth; `enableThinking` is ignored — leave it unset |
-| Hicortex env vars | `HICORTEX_LLM_BASE_URL` + `HICORTEX_LLM_API_KEY` | Override at runtime |
+| Hicortex env vars | `HICORTEX_LLM_BASE_URL` + `HICORTEX_LLM_API_KEY` (+ `HICORTEX_LLM_MODEL`) | Read by a **foreground** `hicortex server` / `hicortex nightly` only. The installed daemon and nightly timer do not inherit your shell environment, so for the installed service put the values in `config.json` — `hicortex doctor` probes the model through that file |
 
-If no LLM is configured, the server starts in **recall-only mode**: search, lessons, and identity work; `/distill` and consolidation are disabled. Run `npx @gamaze/hicortex init` to configure.
+If no LLM is configured, the server starts in **recall-only mode**: search, lessons, and identity work; `/distill` and consolidation are disabled. Run `npx @gamaze/hicortex init` to configure (or answer the model question in `init apply`), then confirm with `hicortex doctor` — a configured model that does not answer is reported as broken, not as configured.
 
 ## Database
 
@@ -444,12 +503,18 @@ npm test
 
 ## Troubleshooting
 
+**Start with `hicortex doctor`.** It checks the things `status` only labels: is the server reachable, does the configured model answer one small real call, is the nightly scheduled (enabled and active), is the store readable, is every harness chosen at install connected. Each failed row names the command that fixes it; the exit code tells the truth — 0 healthy, 2 degraded (a warning, nothing required broken), 1 broken. `--json` prints the same checks as one document. Doctor never repairs, never changes config, never restarts anything, and never prints the auth token or an API key.
+
+**The server listens on every interface (0.0.0.0), not just localhost.** That is by design — thin clients and remote agents must reach it. It is not an exposure: every route except the public `/health` probe requires the server's auth token, and only connections from the server's own machine bypass it. Remote callers (another machine's Claude Code, Hermes, OpenClaw, an MCP client) need the token `hicortex status` shows on the server machine; for a client install, hand it over with `init --server <url> --token-file <path>` or `--token-stdin`.
+
 **`init` fails with "Refusing to write ~/.hicortex/config.json":** the file exists but is not valid JSON — usually a hand-edit slip (a trailing comma, a truncated write). `init` refuses rather than overwriting it, because overwriting would lose `authToken`, `licenseKey`, and your `domains` list. Two ways out:
 
 1. **Preferred — fix the JSON.** The error names the parse failure and its position. Correct it and re-run `init`. Nothing is lost.
 2. **`npx @gamaze/hicortex init --repair-config`.** Moves the broken file to `config.json.corrupt-<timestamp>` and rebuilds from scratch. Nothing is deleted, and it prints the top-level key names it found (names only — never secret values) so you know what to copy back. **This mints a new `authToken`**, so every thin client pointing at this server must be updated or its recall will silently 401 (recall is fail-soft — you will see no error, just no memories).
 
 The nightly and the server behave differently on purpose: a malformed config makes them log a warning and run degraded rather than refuse to start, so a broken config never takes recall offline.
+
+**Dashboard shows a login card:** the console needs the install's token — `hicortex status` on the server machine prints it; localhost connections skip it. `hicortex doctor` confirms the server is reachable.
 
 **Tools not visible to agent (OC):** The plugin auto-adds tools to `tools.allow` on startup. Restart the gateway after install.
 
@@ -465,4 +530,4 @@ The nightly and the server behave differently on purpose: a malformed config mak
 
 **Multiple CC sessions:** The HTTP server handles multiple concurrent sessions. Do not use stdio transport — it spawns separate processes per session.
 
-**Ollama timeout on large sessions:** Hicortex uses streaming mode with 3 retries (30s, 60s, 120s backoff). If first call fails (model loading), retry handles it automatically.
+**Ollama timeout on large sessions:** Hicortex uses streaming mode with one 60 s retry on a total failure (a second consecutive failure counts toward the endpoint breaker instead). If the first call fails while the model loads, the retry usually covers it.

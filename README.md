@@ -25,13 +25,15 @@ Claude Desktop: one "yes" during init.
 
 Auto-detects your environment, configures one LLM (Ollama, the Claude CLI, or an API key), installs a local daemon (launchd on macOS, systemd on Linux), and registers MCP tools with Claude Code.
 
+**Or install with your agent:** paste one prompt to your AI agent and answer its questions in the conversation — the agent runs `init plan` (read-only: what the installer found and what it asks), relays the questions one at a time, installs with `init apply --answers <file>`, and proves the result with `hicortex doctor`. Nothing is chosen on your behalf and secrets never touch a command line. The agent's instructions are in [docs/agent-install.md](docs/agent-install.md).
+
 For multi-machine setups, point thin clients at a shared server — no local DB or LLM on the clients:
 
 ```bash
 npx @gamaze/hicortex init --server https://your-server.example.com
 ```
 
-`init` auto-detects the other harnesses and installs their clients: a Pi extension (`~/.pi/agent/extensions/hicortex.ts` — pushed recall, identity + lessons, the ten tools; or copy `pi-extension/hicortex/index.ts` there manually), an OpenCode plugin (`~/.config/opencode/plugins/hicortex.ts` — the same trio; or copy `opencode-plugin/hicortex/index.ts` there manually), the Hermes plugin, and the OpenClaw plugin. [pi-mcp-adapter](https://github.com/nicobailon/pi-mcp-adapter) remains a generic MCP escape hatch for any harness (verified against the SSE endpoint) — Pi no longer needs it. See the [install docs](https://hicortex.gamaze.com/docs/installation).
+`init` auto-detects the other harnesses and installs their clients: a Pi extension (`~/.pi/agent/extensions/hicortex.ts` — pushed recall, identity + lessons, the nine tools; or copy `pi-extension/hicortex/index.ts` there manually), an OpenCode plugin (`~/.config/opencode/plugins/hicortex.ts` — the same trio; or copy `opencode-plugin/hicortex/index.ts` there manually), and the Hermes plugin — only the harnesses it detects or you name with `init --clients`. OpenClaw is the exception: its plugin is installed by `openclaw plugins install @gamaze/hicortex`, not by init. [pi-mcp-adapter](https://github.com/nicobailon/pi-mcp-adapter) remains a generic MCP escape hatch for any harness (verified against the SSE endpoint) — Pi no longer needs it. See the [install docs](https://hicortex.gamaze.com/docs/installation.html).
 
 ## How it works
 
@@ -50,7 +52,8 @@ The first nightly run captures the last 7 days of sessions by default (not your 
 ## Features
 
 - **Per-prompt recall push** — relevant memory lands in context every turn; the agent fetches full content with `hicortex_get` only when it needs it.
-- **Memory analytics** at `/dashboard` — growth, recall adoption, and a nightly digest of what was learned.
+- **A console for the whole fleet** at `/dashboard` — agents (flat, by space, by machine), analytics, the memory brain and its map, and two live drawers: Customization (the standing identity) and Spaces.
+- **Spaces — private memory pools** beside the shared one: per-space members, workspace patterns and an optional model; capture is stamped, reads are gated on the server, consolidation never mixes spaces, and a space can be archived (frozen, invisible, restorable) instead of deleted.
 - **Knowledge graph** at `/viz` — memories clustered by domain, connected by relationship edges.
 - **Domains & tags** — multi-tag classification with a configurable vocabulary; your categories drift with your data.
 - **Learnings from reflection** — nightly reflection extracts general, reusable Learnings, not just Experience logs.
@@ -61,7 +64,7 @@ The first nightly run captures the last 7 days of sessions by default (not your 
 
 ## MCP
 
-Nine MCP tools — `hicortex_search`, `hicortex_get`, `hicortex_recent`, `hicortex_ingest`, `hicortex_lessons`, `hicortex_index`, `hicortex_graph`, `hicortex_update`, `hicortex_delete` — plus a `/learn` skill to save explicit learnings. [Full reference →](https://hicortex.gamaze.com/docs/)
+Ten MCP tools — `hicortex_search`, `hicortex_get`, `hicortex_recent`, `hicortex_ingest`, `hicortex_learnings` (`hicortex_lessons` kept as an alias), `hicortex_identity`, `hicortex_index`, `hicortex_graph`, `hicortex_update`, `hicortex_delete` — plus a bundled memory skill (`hicortex-memory`) for OpenClaw agents covering the same tools. [Full reference →](https://hicortex.gamaze.com/docs/)
 
 ## Stack
 
@@ -74,7 +77,7 @@ git clone https://github.com/gamaze-labs/hicortex.git
 cd hicortex
 ```
 
-[AGENTS.md](AGENTS.md) at the repository root defines the machine-checkable verification contract. "Done" means the full command chain exits with code 0. The contract mirrors what CI runs. Contributors — human or agent — run it before claiming work complete.
+Before you open a pull request, build the package and make sure it compiles: `cd packages/hicortex && npm install && npm run build`. The project's test suite runs in the maintainers' CI and is not part of this repository.
 
 Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
