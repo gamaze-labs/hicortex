@@ -626,12 +626,14 @@ export interface HicortexConfig {
    */
   captureCooldownHours?: number;
   /**
-   * Hours (0–23, local time) for the CONSOLIDATION timer — the full nightly
-   * (capture + distill + score + reflect + link), installed by `init` for
-   * server/co-located mode ONLY (0.17). Default [10, 22]: the 22:00 evening
-   * slot distills the day's sessions the same day; the 10:00 morning slot
-   * catches the night's and the previous evening's tail. Omitted on client
-   * installs (no local DB → no timer). Validated by parseHours.
+   * Hours (0–23, local time) for the scheduled nightly — the full
+   * consolidation nightly (capture + distill + score + reflect + link) on a
+   * server/co-located machine (default [10, 22]: the 22:00 evening slot
+   * distills the day's sessions the same day; the 10:00 morning slot catches
+   * the night's and the previous evening's tail), the capture-only nightly on
+   * a client (default [8, 20], #714 — two hours ahead of the server's default
+   * drains so the day's sessions are distilled the same evening). Installed
+   * by `init` on every machine. Validated by parseHours.
    */
   consolidationHours?: number[];
   /**

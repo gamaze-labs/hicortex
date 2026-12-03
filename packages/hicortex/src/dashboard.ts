@@ -187,13 +187,12 @@ export interface DashboardMetrics {
     uses_per_showing: number | null;
   };
   /**
-   * #578 — the quality scoreboard block: Tier-1 aggregates (7d + 30d), the
-   * graded aggregates, and the corpus-health trio. Stamped by the NIGHTLY
-   * snapshot writer ONLY (the dup-cluster KNN is far too heavy per dashboard
-   * load — the card renders the trio from this series, never live); the
+   * #578 — the quality scoreboard block: Tier-1 aggregates (7d + 30d) and
+   * the graded aggregates. Stamped by the NIGHTLY snapshot writer ONLY; the
    * live dashboard path computes tier1/changes from raw events at render
    * instead (handleDashboardData). Undefined on backfilled rows. New keys
    * only — the metrics blob is a stable contract, existing keys untouched.
+   * (A corpus-health trio was part of this block until #715 removed it.)
    */
   quality?: QualitySnapshotBlock;
 }
@@ -730,13 +729,15 @@ export function writeSnapshot(
   if (memorySoftCap !== undefined) {
     metrics.capacity = { memory_soft_cap: memorySoftCap };
   }
-  // #578 — the quality block: Tier-1 (7d + 30d) + graded aggregates + the
-  // corpus trio, computed HERE (nightly writer only — the per-request
-  // dashboard path never runs the dup-cluster KNN; the card renders the trio
-  // from this snapshot series). `runAt` is the caller-chosen instant, so the
-  // block's windows are deterministic for tests. Fail-soft like every
-  // snapshot extra: a quality computation error must not lose the whole
-  // snapshot row — surface and write the base metrics.
+  // #578 — the quality block: Tier-1 (7d + 30d) + graded aggregates,
+  // computed HERE (nightly writer only — the per-request dashboard path
+  // renders its Tier-1 from the event store). #715 removed the corpus trio
+  // from this block: its dup-cluster count rebuilt the whole-corpus KNN
+  // graph after every run for a number nothing read. `runAt` is the
+  // caller-chosen instant, so the block's windows are deterministic for
+  // tests. Fail-soft like every snapshot extra: a quality computation error
+  // must not lose the whole snapshot row — surface and write the base
+  // metrics.
   try {
     metrics.quality = buildQualitySnapshotBlock(db, { now: new Date(runAt) });
   } catch (qErr) {

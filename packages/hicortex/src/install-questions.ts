@@ -168,7 +168,7 @@ export function questionsFor(facts: InstallFacts): Question[] {
       required: true,
       options: [
         { id: "server", label: "New server here", detail: "Installs the background server daemon and the nightly job on this machine." },
-        { id: "client", label: "Join an existing server", detail: "Needs the server's address (next question). No daemon and no nightly job here." },
+        { id: "client", label: "Join an existing server", detail: "Needs the server's address (next question). No daemon — a capture-only nightly job is installed here." },
       ],
     },
     {
@@ -867,7 +867,7 @@ function renderActions(facts: InstallFacts): string[] {
     `  • server mode: installs the server daemon (${unitDir}) and the nightly job (${timer}), and writes ${facts.hicortexHome}/config.json: ` +
       "the auth token (generated, never overwritten), a stable agent id, the 5 default memory domains and the chosen harness list (`clients`); " +
       "plus the localhost auth-bypass marker.",
-    `  • client mode: writes ${facts.hicortexHome}/config.json (mode, serverUrl, token) and the chosen \`clients\`; installs no daemon and no timer.`,
+    `  • client mode: writes ${facts.hicortexHome}/config.json (mode, serverUrl, token) and the chosen \`clients\`; installs no daemon and a capture-only nightly timer (${timer}) running \`nightly --capture-only\`.`,
     "  • both: connects ONLY the harnesses you list — the harnesses question says what each one writes.",
     `  • The server listens on ${BIND} — every interface. Remote callers need the auth token; localhost bypasses it.`,
   ];

@@ -29,7 +29,7 @@
 
 import { hicortexHome } from "./paths.js";
 import { writeLocalhostBypassMarker } from "./localhost-bypass.js";
-// A separate import line on purpose: tests/localhost-bypass.test.ts pins the
+// A separate import line on purpose: the localhost-bypass unit test pins the
 // line above as the marker-wiring guard.
 import { localhostBypassMarkerPath } from "./localhost-bypass.js";
 import { sendLifecycleEvent } from "./telemetry.js";
@@ -2621,7 +2621,7 @@ async function executeInstall(resolved: ResolvedInstall, facts: InstallFacts, op
     // unit from a 0.17–0.26 install is removed so re-init never resurrects it;
     // customize the consolidation slots via consolidationHours in config.json.
     removeCaptureWatchdogTimer();
-    const timer = installConsolidationTimer(resolveConsolidationHours("server") ?? DEFAULT_CONSOLIDATION_HOURS);
+    const timer = installConsolidationTimer(resolveConsolidationHours("server"));
     written.push(...timer.files);
     if (!timer.ok) {
       failed.push(`the nightly timer did not install — enable it manually with: ${timer.manualCommand}`);
@@ -2671,7 +2671,7 @@ async function executeInstall(resolved: ResolvedInstall, facts: InstallFacts, op
     if (cc) ccHooks();
     if (cc) note("claude-code", ccLines);
   } else {
-    // ---- Client mode: no local DB, no LLM, no daemon, no timer. ----------
+    // ---- Client mode: no local DB, no LLM, no daemon — capture timer. ----
     const serverUrl = resolved.serverUrl!;
     const authToken = resolved.token ?? "";
     const detected: Record<HarnessId, boolean> = {
@@ -2727,15 +2727,23 @@ async function executeInstall(resolved: ResolvedInstall, facts: InstallFacts, op
     // CC hooks + the static CLAUDE.md cleanup (Claude Code, when chosen)
     if (cc) ccHooks();
 
-    // Scheduling cleanup — clients have no local DB → no consolidation timer.
-    // Remove the RETIRED capture watchdog (#596 — obsolete since the distill
-    // queue #529) and any legacy full-nightly timer a pre-0.17 install left
-    // behind, so re-init never resurrects either. Client capture runs whenever
-    // `hicortex nightly` fires on the machine (the nightly's capture phase;
-    // no separate capture timer exists — see the #596 note for the
-    // stock-npx-client scheduling story).
+    // Scheduling — the client's CAPTURE timer (#714): the same `hicortex-nightly`
+    // unit names as the server's consolidation timer, running
+    // `nightly --capture-only` (a client has no local DB to consolidate, but its
+    // sessions still have to be read and shipped — before #714 a client
+    // captured only when someone ran the nightly by hand). Slots:
+    // `consolidationHours` → legacy `nightlyHour` → the client default [8, 20].
+    // The RETIRED capture watchdog (#596 — obsolete since the distill queue
+    // #529) is still removed so a 0.17–0.26 leftover never comes back; re-init
+    // overwrites a hand-made `hicortex-nightly` unit with the standard one (the
+    // server's existing re-init contract, now the client's too). A platform
+    // with no supported scheduler never fails the install — the installer
+    // prints the by-hand command instead (clientCaptureTimerFailure).
     removeCaptureWatchdogTimer();
-    removeConsolidationTimer();
+    const timer = installClientCaptureTimer(resolveConsolidationHours("client"));
+    written.push(...timer.files);
+    const timerFailure = clientCaptureTimerFailure(timer);
+    if (timerFailure) failed.push(timerFailure);
 
     // The other chosen harnesses. A token that came from --token-file /
     // --token-stdin was kept off the screen on purpose — the hint names the
@@ -2749,20 +2757,21 @@ async function executeInstall(resolved: ResolvedInstall, facts: InstallFacts, op
     await claudeDesktopStep(serverUrl, authToken);
 
     if (cc) note("claude-code", ccLines);
-
-    console.log("\n✓ Hicortex client setup complete!\n");
   }
 
-  // The summary + the install ping are the same in both flows.
+  // The summary + the install ping are the same in both flows. #714: a client
+  // whose capture timer failed to enable gets the same INCOMPLETE summary
+  // (and exit 1) as a server whose nightly timer did — a client with no
+  // schedule silently stops capturing.
   const authTokenStored = resolved.mode === "server" || resolved.token ? configPath : null;
-  if (resolved.mode === "server") {
-    if (failed.length > 0) {
-      console.log("\n✗ Hicortex setup INCOMPLETE:");
-      for (const failure of failed) console.log(`  - ${failure}`);
-      console.log();
-    } else {
-      console.log("\n✓ Hicortex setup complete!\n");
-    }
+  if (failed.length > 0) {
+    console.log(`\n✗ Hicortex ${resolved.mode === "client" ? "client " : ""}setup INCOMPLETE:`);
+    for (const failure of failed) console.log(`  - ${failure}`);
+    console.log();
+  } else if (resolved.mode === "server") {
+    console.log("\n✓ Hicortex setup complete!\n");
+  } else {
+    console.log("\n✓ Hicortex client setup complete!\n");
   }
   printTelemetryDisclosure();
   // Install ping (0.15.2) — sent AFTER the disclosure above, opt-out aware, so
@@ -3170,7 +3179,7 @@ async function runClientInit(serverUrl: string, agentName: string | undefined, s
   for (const note of outcome.notes) console.log(note);
   console.log("How it works:");
   console.log("  • MCP tools (search, identity, ingest) talk to the remote server");
-  console.log("  • Nightly pipeline denoises CC transcripts, POSTs to server for distillation");
+  console.log("  • A scheduled capture-only nightly denoises this machine's transcripts and POSTs them to the server for distillation");
   console.log("  • Lessons fetched live at each CC session start (SessionStart hook)");
   console.log("  • No local database — all memories stored on the server");
   if (hermes) {
@@ -3182,11 +3191,15 @@ async function runClientInit(serverUrl: string, agentName: string | undefined, s
 }
 
 /**
- * Scheduling: ONE scheduled unit — the CONSOLIDATION timer
- * (`hicortex-nightly`): full `nightly` (capture + distill + score + reflect +
- * link). Server/co-located ONLY — clients have no local DB, so no
- * consolidation timer is installed (and a legacy one left by a pre-0.17
- * install is removed). Fixed slots (default [10, 22]).
+ * Scheduling: ONE scheduled unit per machine — `hicortex-nightly`. On the
+ * machine that owns the database it is the CONSOLIDATION timer: full
+ * `nightly` (capture + distill + score + reflect + link), fixed slots
+ * (default [10, 22]). On a CLIENT (#714) it is the CAPTURE timer: the same
+ * unit names running `nightly --capture-only` (default [8, 20]) — a client
+ * has no local DB to consolidate, but its sessions still have to be read and
+ * shipped, and nothing else on a client machine does it (the watchdog is
+ * retired, so before #714 a client captured only when someone ran
+ * `hicortex nightly` by hand).
  *
  * The CAPTURE WATCHDOG (`hicortex-capture`, 0.17 #239 — a short-interval
  * timer firing `nightly --capture-only --watchdog`) is RETIRED (#596): since
@@ -3195,19 +3208,29 @@ async function runClientInit(serverUrl: string, agentName: string | undefined, s
  * inbox-arrival latency, which nothing consumes. init no longer generates or
  * enables `hicortex-capture` units and instead REMOVES a leftover pair from a
  * 0.17–0.26 install (so an old install is cleaned by its next init, and a
- * re-init can never resurrect the unit). The watchdog's latent self-seed
- * failure (a unit replaced mid-boot keeps a stale OnBootSec anchor and never
- * elapses again) dies with it — if a timer of this shape is ever rebuilt for a
- * real need, anchor it with OnActiveSec, not OnBootSec.
+ * re-init can never resurrect the unit). The retired name is never reused.
+ * The watchdog's latent self-seed failure (a unit replaced mid-boot keeps a
+ * stale OnBootSec anchor and never elapses again) dies with it — if a timer
+ * of this shape is ever rebuilt for a real need, anchor it with OnActiveSec,
+ * not OnBootSec.
  *
- * Customize: `consolidationHours` (the consolidation slots) in config.json.
- * Re-init rewrites the timer to the resolved standard (the pre-0.17 "never
- * overwrite" contract is intentionally relaxed so the fleet adopts the
- * standard). The legacy single `nightlyHour` is honoured as a one-slot
- * consolidation fallback only when `consolidationHours` is absent (preserves
- * "one daily job at H").
+ * Customize: `consolidationHours` (the scheduled slots, both roles) in
+ * config.json. Re-init rewrites the timer to the resolved standard (the
+ * pre-0.17 "never overwrite" contract is intentionally relaxed so the fleet
+ * adopts the standard). The legacy single `nightlyHour` is honoured as a
+ * one-slot fallback only when `consolidationHours` is absent (preserves "one
+ * daily job at H").
  */
 const DEFAULT_CONSOLIDATION_HOURS = [10, 22];
+/**
+ * #714 — a client's capture-only slots. Two hours AHEAD of the server's
+ * default drains ([10, 22], each with up to an hour of jitter): a client's
+ * capture is only useful once the server's next drain picks it up, so
+ * capturing two hours early means the day's sessions are distilled the same
+ * evening instead of waiting for the next morning. A user who moves the
+ * server's `consolidationHours` moves every client's slots too (same key).
+ */
+const DEFAULT_CLIENT_CAPTURE_HOURS = [8, 20];
 
 /**
  * #256 — timer jitter default (seconds). Applied to newly-generated timers so a
@@ -3259,20 +3282,19 @@ export function randomMinuteOffset(jitterSec: number, rand: () => number = Math.
 }
 
 /**
- * Resolve the CONSOLIDATION hours (the only scheduled timer). Returns null in
- * client mode (no local DB → no consolidation timer).
+ * Resolve the scheduled nightly's hours for this machine's role: the
+ * consolidation slots on a server (default [10, 22]) / the capture-only slots
+ * on a client (default [8, 20], #714).
  *
  * Priority: `consolidationHours` array → legacy `nightlyHour` (single int, only
- * when the array key is absent → one consolidation slot at H, preserving the
- * pre-0.17 "one daily job" intent) → role default ([10, 22] server / null client).
+ * when the array key is absent → one slot at H, preserving the pre-0.17 "one
+ * daily job" intent) → role default.
  */
-export function resolveConsolidationHours(mode: "server" | "client", configDir = HICORTEX_HOME): number[] | null {
+export function resolveConsolidationHours(mode: "server" | "client", configDir = HICORTEX_HOME): number[] {
   let config: Record<string, unknown> = {};
   try {
     config = JSON.parse(readFileSync(join(configDir, "config.json"), "utf-8"));
   } catch { /* no config yet — use the standard default */ }
-
-  if (mode === "client") return null; // clients have no local DB → no consolidation timer
 
   const arr = parseHours(config, "consolidationHours");
   if (arr) return arr;
@@ -3280,7 +3302,7 @@ export function resolveConsolidationHours(mode: "server" | "client", configDir =
   const legacy = readLegacyNightlyHour(config);
   if (legacy !== null) return [legacy];
 
-  return DEFAULT_CONSOLIDATION_HOURS;
+  return mode === "server" ? DEFAULT_CONSOLIDATION_HOURS : DEFAULT_CLIENT_CAPTURE_HOURS;
 }
 
 /** Read the legacy `nightlyHour` (single int 0–23) if validly set, else null. */
@@ -3658,32 +3680,40 @@ function warnSystemdDropInShadow(unitBase: string, derivedTimeoutMin: number): v
 }
 
 /**
- * Remove the consolidation timer + service (and the macOS plist). Used on
- * CLIENT installs: clients have no local DB, so a pre-0.17 `hicortex-nightly`
- * timer (which auto-capture-onlys on clients) is redundant with the nightly
- * their host already runs — remove it so it doesn't double-fire.
+ * Install the CLIENT capture timer (#714): the same `hicortex-nightly` unit
+ * names as the server's consolidation timer (systemd service + timer on
+ * Linux, the plist on macOS), running `nightly --capture-only` — a client has
+ * no local DB to consolidate, but its sessions must still be read and shipped
+ * to the server's /distill. Same writer (`writeScheduleUnit`), same
+ * overwrite-on-re-init contract, same jitter, `Persistent=true`. The
+ * watchdog's old `hicortex-capture` name stays retired — never reuse it
+ * (every init removes it).
  */
-function removeConsolidationTimer(): void {
+export function installClientCaptureTimer(hours: number[]): UnitInstallResult {
+  return writeScheduleUnit({
+    unitBase: "hicortex-nightly",
+    plistLabel: "com.gamaze.hicortex-nightly",
+    serviceDesc: "Hicortex Nightly Capture (client — denoise + POST /distill)",
+    timerDesc: "Hicortex Capture Timer (client)",
+    nightlyArgs: ["nightly", "--capture-only"],
+    hours,
+    // Backstop only, NOT an operating limit — capture is no-LLM and bounded.
+    // The retired capture watchdog used this same 30-min value for the same
+    // work; the nightlyTimeBudgetMinutes derivation governs the consolidation
+    // unit, which a client never runs.
+    timeoutMin: 30,
+  });
+}
+
+/**
+ * The client capture-timer outcome as an install-failure line (null = no
+ * failure). A failed enable on Linux/macOS fails the run exactly like the
+ * server's timer; a platform with NO supported scheduler never does —
+ * writeScheduleUnit already printed its one line saying capture is not
+ * scheduled there and how to run `nightly --capture-only` by hand (#714).
+ */
+export function clientCaptureTimerFailure(result: UnitInstallResult): string | null {
   const os = platform();
-  if (os === "darwin") {
-    const plistPath = join(homedir(), "Library", "LaunchAgents", "com.gamaze.hicortex-nightly.plist");
-    if (existsSync(plistPath)) {
-      try { execSync(`launchctl unload ${plistPath} 2>/dev/null`, { stdio: "pipe" }); } catch { /* not loaded */ }
-      try { rmSync(plistPath); console.log("  ✓ Removed legacy nightly timer (client mode — capture-only)"); } catch { /* leave it */ }
-    }
-  } else if (os === "linux") {
-    try { execSync("systemctl --user disable --now hicortex-nightly.timer 2>/dev/null", { stdio: "pipe" }); } catch { /* not installed */ }
-    const unitDir = join(homedir(), ".config", "systemd", "user");
-    let removed = false;
-    for (const name of ["hicortex-nightly.timer", "hicortex-nightly.service"]) {
-      const p = join(unitDir, name);
-      if (existsSync(p)) {
-        try { rmSync(p); removed = true; } catch { /* leave it */ }
-      }
-    }
-    if (removed) {
-      try { execSync("systemctl --user daemon-reload 2>/dev/null", { stdio: "pipe" }); } catch { /* fine */ }
-      console.log("  ✓ Removed legacy nightly timer (client mode — capture-only)");
-    }
-  }
+  if (os !== "linux" && os !== "darwin") return null;
+  return result.ok ? null : `the capture timer did not install — enable it manually with: ${result.manualCommand}`;
 }

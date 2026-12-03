@@ -4828,7 +4828,7 @@ function acctMenuPlan(a) {
    North_Dakota prefixes — → usd, anything else → eur, ANY error or
    unrecognized zone fails open to eur); a stored hctx-cur choice is
    validated and always wins. This duplicates the marketing site's rule on
-   purpose: web/ and this package asset are separate surfaces that share no
+   purpose: the website and this package asset are separate surfaces that share no
    code — the SAME key keeps the two toggles converged. */
 const US_ZONES = ["America/New_York","America/Chicago","America/Denver","America/Phoenix","America/Los_Angeles","America/Anchorage","America/Juneau","America/Sitka","America/Metlakatla","America/Nome","America/Yakutat","America/Adak","America/Boise","America/Detroit","America/Menominee","America/Puerto_Rico","America/St_Thomas","Pacific/Honolulu","Pacific/Guam","Pacific/Saipan","Pacific/Pago_Pago","America/Indiana/","America/Kentucky/","America/North_Dakota/"];
 function isUsTz(z) {
@@ -4865,7 +4865,7 @@ try { const saved = localStorage.getItem("hctx-cur"); if (saved === "usd" || sav
    inside it is never a computed value. The savings note is a derived
    ANNOTATION, not a price point — it carries no qualifier. The bullets
    are the marketing site's Cloud feature lines, verbatim (lockstep-
-   pinned against web/index.html); both periods are the same Cloud
+   pinned against the website's page); both periods are the same Cloud
    product, so both carry the same set. */
 const PLAN_OPTIONS = [
   { id: "annual", posts: "annual", name: "Annual", prices: { eur: { price: "€108/year (incl. 25.5% VAT)", note: "€9/mo · 25% off" }, usd: { price: "$108/year (excl. tax)", note: "$9/mo · 25% off" } }, cta: "Choose annual", bullets: ["Fully managed — no API keys needed", "Claude Code, Hermes, OpenClaw, Pi, OpenCode", "10,000 memories included", "Up to 10 agents", "Learnings & nightly reflection", "Semantic search + knowledge graph", "Multi-machine support"] },

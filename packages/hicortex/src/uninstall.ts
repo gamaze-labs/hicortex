@@ -143,8 +143,9 @@ export async function runUninstall(): Promise<number> {
 
   // 1. Stop and remove the daemon + every Hicortex timer (or a timer keeps
   //    firing against a half-removed install). Current installs have one
-  //    scheduled job — the consolidation timer (hicortex-nightly; server /
-  //    co-located only). Legacy units are removed too: the capture watchdog
+  //    scheduled job under the shared `hicortex-nightly` name — the full
+  //    nightly on a server/co-located machine, the capture-only nightly on a
+  //    client (#714). Legacy units are removed too: the capture watchdog
   //    (hicortex-capture, retired #596 — an old install keeps it until its
   //    next init/uninstall) and the pre-0.17 single nightly.
   const os = platform();

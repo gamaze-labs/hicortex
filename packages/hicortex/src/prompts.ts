@@ -3,7 +3,7 @@
  * Copied EXACTLY from the Python codebase (proven working prompts).
  *
  * SHIPPED SOURCE: this file is compiled into dist/ and published to npm + the
- * public mirror (it is NOT in .publicignore). Any example, name, or detail in
+ * public mirror (it is a public file). Any example, name, or detail in
  * these prompts is therefore public. Use generic, anonymous examples — never
  * real internal project/tool/host names or real incident specifics. The
  * infra-name denylist cannot catch conceptual leaks, only known names.
@@ -105,7 +105,7 @@ No explanations. Just the JSON array.`;
  * lessons. The confidential line keeps one absolute: credentials/passwords/
  * API keys/secrets are never included. Everything else in the prompt
  * (generality bar, examples, output schema) is shared verbatim by both
- * pools — pinned by tests/reflection-prompt.test.ts.
+ * pools — pinned by a unit test.
  *
  * #642 SPACE-AWARE: the optional `privacyLine` argument is the RESOLVED
  * per-space line (SpaceDef.privacyLine — concrete by the time a SpaceDef

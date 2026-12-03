@@ -9,10 +9,12 @@
  *   0  HEALTHY   every required check ok, no warning
  *   1  BROKEN    a required check failed — the server unreachable, no model
  *                configured or the model not answering (server mode), the
- *                nightly timer not enabled and active (server mode), the store
- *                unreadable, a harness chosen at install not connected
- *   2  DEGRADED  nothing required broken, at least one warning — e.g. client
- *                mode's nightly, which Hicortex does not schedule
+ *                nightly timer not enabled and active (server and client
+ *                mode — a client's timer is capture-only, same unit names),
+ *                the store unreadable, a harness chosen at install not
+ *                connected
+ *   2  DEGRADED  nothing required broken, at least one warning — e.g. a
+ *                machine whose scheduler could not be consulted
  *
  * The checks: 1. server reachable · 2. the model answers ONE small real call ·
  * 3. capture scheduled (enabled AND active, not merely a unit file) · 4. the
@@ -260,14 +262,17 @@ function scheduleFileFallback(path: string, supervisor: string, confirmCommand: 
     : fail("nightly", `no nightly schedule found (${path} absent) and ${supervisor} is unavailable`, RERUN_INIT);
 }
 
+/**
+ * The schedule check — SAME check for both roles (#714): a client's
+ * capture-only timer uses the same `hicortex-nightly` unit names the server's
+ * consolidation timer does, so "enabled and active" means the same thing
+ * everywhere. Only the wording differs: on a client the job captures ("capture
+ * scheduled"), on a server it runs the full nightly.
+ */
 function nightlyCheck(deps: DoctorDeps, ctx: DoctorContext): Check {
-  if (ctx.mode === "client") {
-    return warn(
-      "nightly",
-      "client mode — Hicortex installs no nightly here; unless you scheduled one, nothing captures this machine's sessions",
-      "schedule `npx @gamaze/hicortex nightly` yourself (a cron job, a systemd user timer or launchd)",
-    );
-  }
+  const client = ctx.mode === "client";
+  const scheduledLead = client ? "capture scheduled" : "scheduled";
+  const kind = client ? "capture" : "nightly";
   if (deps.platform === "linux") {
     const unit = "hicortex-nightly.timer";
     const enabled = querySupervisor(deps, `systemctl --user is-enabled ${unit}`);
@@ -283,10 +288,10 @@ function nightlyCheck(deps: DoctorDeps, ctx: DoctorContext): Check {
     if (!active.ok) {
       return fail("nightly", `enabled but not active — systemctl --user is-active ${unit} says "${active.out || "inactive"}"`, `systemctl --user enable --now ${unit}`);
     }
-    return ok("nightly", `scheduled — systemd user timer ${unit} is enabled and active`);
+    return ok("nightly", `${scheduledLead} — systemd user timer ${unit} is enabled and active`);
   }
   if (deps.platform === "darwin") {
-    // The label install writes (installConsolidationTimer's plistLabel) — not a guess.
+    // The label install writes (the timers' shared plistLabel) — not a guess.
     const label = "com.gamaze.hicortex-nightly";
     const plist = join(deps.home, "Library", "LaunchAgents", `${label}.plist`);
     const listed = querySupervisor(deps, `launchctl list ${label}`);
@@ -296,9 +301,9 @@ function nightlyCheck(deps: DoctorDeps, ctx: DoctorContext): Check {
         ? fail("nightly", `not loaded — launchctl list ${label} says "${listed.out}"`, `launchctl load ${plist}`)
         : fail("nightly", `not scheduled — no ${label} plist is installed`, RERUN_INIT);
     }
-    return ok("nightly", `scheduled — launchd job ${label} is loaded`);
+    return ok("nightly", `${scheduledLead} — launchd job ${label} is loaded`);
   }
-  return warn("nightly", `no scheduler on ${deps.platform} — init installs no nightly here`, "schedule the nightly by hand: npx @gamaze/hicortex nightly");
+  return warn("nightly", `no scheduler on ${deps.platform} — init installs no ${kind} timer here`, `schedule it by hand: npx @gamaze/hicortex nightly${client ? " --capture-only" : ""}`);
 }
 
 function storeCheck(deps: DoctorDeps, ctx: DoctorContext): Check {

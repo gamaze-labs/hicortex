@@ -31,7 +31,7 @@ export const DEFAULT_NIGHTLY_TIME_BUDGET_MINUTES = 240;
 
 /**
  * Cooperative deadline handle. Injectable clock (`now`) so tests can pin or
- * advance time deterministically (the reconsolidation.test.ts 0.000001-minute
+ * advance time deterministically (a unit test's 0.000001-minute
  * pattern). All methods are safe to call after expiry — they keep answering.
  */
 export interface RunDeadline {

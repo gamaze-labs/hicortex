@@ -12,10 +12,10 @@ packages/hicortex/hermes-plugin/
 packages/hicortex/pi-extension/
 packages/hicortex/opencode-plugin/
 
-# distill-ab-check harness outputs (scripts/distill-ab-check README)
+# distillation A/B harness outputs (see the harness README)
 distill-ab-out-*/
 
-# reflection-ab-check harness outputs (scripts/reflection-ab-check README, #602)
+# reflection A/B harness outputs (see the harness README, #602)
 reflection-ab-out-*/
 
 # Local prototypes, previews and test homes (owner decision 2026-09-25): never committed

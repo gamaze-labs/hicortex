@@ -41,5 +41,5 @@ The installer is an interview with two commands: `init plan` reads the machine a
 
 - The installer connects Claude Code, Hermes, Pi and opencode itself. **OpenClaw is not connected by the installer**: the user runs `openclaw plugins install @gamaze/hicortex` and restarts the gateway (the plugin needs a running server). If OpenClaw was chosen, `hicortex doctor` reports it as not connected until that is done.
 - The memory server accepts connections from other machines on your network; they need the install's token (`hicortex status` shows it on the server machine). Connections from the machine itself need no token.
-- The install writes `~/.hicortex/` (config, database, identity), the connections for the agents you listed, and a systemd/launchd schedule for the nightly job (server installs). It sends anonymous usage statistics (counts only, no content); tell the agent "disable telemetry" if you want that off.
+- The install writes `~/.hicortex/` (config, database, identity), the connections for the agents you listed, and a systemd/launchd schedule for the nightly job — the full nightly on a server install, a capture-only nightly on a client. It sends anonymous usage statistics (counts only, no content); tell the agent "disable telemetry" if you want that off.
 - Works on macOS and Linux. Windows is not supported for the server.

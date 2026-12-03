@@ -7,10 +7,10 @@
  *     computed from the #476 event store at RENDER time (handleDashboardData)
  *     and stamped into the nightly snapshot by the snapshot writer.
  *   - The corpus-health trio (near-duplicate cluster count, scope-anchor
- *     rate, canonical-label integrity) is computed by the NIGHTLY snapshot
- *     writer ONLY — the dup-cluster count re-runs the dedup clustering over
- *     every vector, far too heavy per dashboard load — and renders from the
- *     snapshot series, never per-request.
+ *     rate, canonical-label integrity) is GONE (#715): its dup-cluster count
+ *     re-ran the dedup clustering over every vector inside the snapshot
+ *     writer — a whole-corpus KNN pass after every nightly for a number
+ *     nothing read. The snapshot block is Tier-1 + graded aggregates only.
  *   - The weekly auto-grading pass runs inside the nightly, gated by a
  *     state.json week cursor, on its own call lane. NO grading code is
  *     reachable from any HTTP handler.
@@ -32,7 +32,6 @@ import { join } from "node:path";
 
 import {
   CROSS_PROJECT_MIN_SIMILARITY,
-  DEDUP_AUTO_MERGE_THRESHOLD,
   MEMORY_PRECISION_WINDOW_DAYS,
   QUALITY_CHANGES,
   QUALITY_CONTESTED_CONFIDENCE,
@@ -41,8 +40,6 @@ import {
   RECALL_TITLE_CHARS,
 } from "./calibration.js";
 import { readStrictBoolean, readStringConfig } from "./config-read.js";
-import { planDedup } from "./dedup.js";
-import { canonicalizeProject } from "./project-canonicalize.js";
 import { redact } from "./redact.js";
 import { formatIndexLine } from "./recall-index.js";
 import type { RunDeadline } from "./run-deadline.js";
@@ -341,63 +338,6 @@ export function readQualityChanges(
 }
 
 // ---------------------------------------------------------------------------
-// Corpus health trio — computed by the NIGHTLY snapshot writer only, rendered
-// from the snapshot series (never per-request)
-// ---------------------------------------------------------------------------
-
-export interface CorpusHealth {
-  /** Near-duplicate clusters (size > 1) at the dedup merge threshold — the
-   *  SHARED clustering core (planDedup, the same KNN + union-find the
-   *  nightly merge zone and `hicortex dedup` run), so the scoreboard's count
-   *  can never disagree with what a dedup pass would merge. */
-  dup_clusters: number;
-  /** Share of live (non-absorbed) memories with a non-null domain — how much
-   *  of the corpus is anchored to a knowledge scope. Null on an empty
-   *  corpus. */
-  scope_anchor_rate: number | null;
-  /** Count of live memories whose stored project differs from its
-   *  canonicalized form — the #567 drift signal: post-reconcile drift is
-   *  NEW non-canonical rows arriving through some un-normalized path. */
-  canonical_drift: number;
-}
-
-/** The trio. The dup-cluster count re-runs planDedup (read-only) — nightly
- *  cost only, exactly like the merge zone that already runs beside it. The
- *  canonical check uses the MECHANICAL fold (trim + lowercase, no alias
- *  hop): aliases are config-owned and the snapshot writer has no config —
- *  the mechanical fold is the stable definition that still catches every
- *  case/whitespace drift. */
-export function computeCorpusHealth(db: Database.Database): CorpusHealth {
-  const dupClusters = planDedup(db, DEDUP_AUTO_MERGE_THRESHOLD).clusterCount;
-  const live = db
-    .prepare(
-      `SELECT COUNT(*) AS total,
-              SUM(CASE WHEN domain IS NOT NULL THEN 1 ELSE 0 END) AS anchored
-         FROM memories
-        WHERE COALESCE(status, '') != 'absorbed'`,
-    )
-    .get() as { total: number; anchored: number | null };
-  const projectRows = db
-    .prepare(
-      `SELECT project, COUNT(*) AS c
-         FROM memories
-        WHERE COALESCE(status, '') != 'absorbed' AND project IS NOT NULL
-        GROUP BY project`,
-    )
-    .all() as Array<{ project: string; c: number }>;
-  let drift = 0;
-  for (const r of projectRows) {
-    if (canonicalizeProject(r.project) !== r.project) drift += r.c;
-  }
-  return {
-    dup_clusters: dupClusters,
-    scope_anchor_rate:
-      live.total > 0 && live.anchored !== null ? round4(live.anchored / live.total) : null,
-    canonical_drift: drift,
-  };
-}
-
-// ---------------------------------------------------------------------------
 // Graded aggregates — the judgment layer's trend (owner + auto-grader rows)
 // ---------------------------------------------------------------------------
 
@@ -484,13 +424,14 @@ export interface QualitySnapshotBlock {
   tier1_30d: QualityTier1;
   /** Graded aggregates over the retention window. */
   graded: GradedAggregate;
-  /** The corpus-health trio at snapshot time. */
-  corpus: CorpusHealth;
 }
 
 /** Build the nightly quality block. Nightly-only by construction (only
- *  writeSnapshot calls it — the per-request dashboard path never does; the
- *  dup-cluster KNN alone forbids that). */
+ *  writeSnapshot calls it — the per-request dashboard path renders its
+ *  Tier-1 from the event store at request time instead). No corpus-health
+ *  numbers ride this block (#715): the dup-cluster count used to rebuild
+ *  the whole-corpus KNN graph here, after every run, for a number nothing
+ *  read. */
 export function buildQualitySnapshotBlock(
   db: Database.Database,
   opts?: { now?: Date },
@@ -500,7 +441,6 @@ export function buildQualitySnapshotBlock(
     tier1_7d: readQualityTier1(db, 7, { now }),
     tier1_30d: readQualityTier1(db, 30, { now }),
     graded: readGradedAggregate(db, { now }),
-    corpus: computeCorpusHealth(db),
   };
 }
 

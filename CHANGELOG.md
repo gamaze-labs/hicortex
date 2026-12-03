@@ -3,6 +3,16 @@
 All notable changes to this project are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.29.9] — 2026-12-02
+
+### Changed — nightly
+
+- **The nightly no longer rebuilds the neighbour graph of the whole corpus for the dashboard snapshot.** On a large install that silently added a quarter of an hour after "pipeline complete". The dashboard's quality block keeps the numbers that are actually shown; the stored-but-never-read corpus counts are gone from new snapshots. (#715)
+
+### Fixed — install
+
+- **Client installs capture on schedule again.** `init --server <url>` installs a scheduled capture job on the client — the same `hicortex-nightly` systemd timer (or launchd plist) the server gets, running `nightly --capture-only` on fixed local-hour slots (default `[8, 20]`, two hours ahead of the server's default drains so the day's sessions are distilled the same evening; the same `consolidationHours` key moves server and client slots, and the legacy `nightlyHour` is honored as before). Until now a client captured only when someone ran `hicortex nightly` by hand: the consolidation timer was server-only and the old capture watchdog had been retired, so nothing scheduled ran on a client at all. A failed timer enable now fails the client install like a server's; a platform without systemd or launchd never fails — the installer prints the command to schedule capture by hand. `hicortex doctor` gives a client the same schedule check as a server (a missing timer is a failure whose fix is re-running `init`) and says "capture scheduled" when it is in place. **Existing clients must re-run `init --server <url>` once to get the schedule** — nothing scheduled runs there yet, so no upgrade can install it by itself. Re-running `init` overwrites a hand-made `hicortex-nightly` unit with the standard one, the same contract the server has always had. (#714)
+
 ## [0.29.8] — 2026-12-01
 
 ### Changed — console
@@ -411,12 +421,12 @@ _0.29.4 was an rc-only iteration cut the same day; its content — the Customiza
 
 ## [0.20.3] — 2026-09-10
 
-npm package-page fixes; no product code changes. The npm page for ≤0.20.1 showed an empty README even though the README shipped inside every tarball (44.6 kB, verified). Root cause, established live across two republish attempts (0.20.2 tarball publish, 0.20.3 directory publish — the readme stayed 0 bytes both times): the registry `readme` field the page renders is a standalone packument field, set when the package was created and never touched by publishing. It is updated directly through the registry API (`scripts/update-npm-readme.sh`, #364). For scale: typescript, @angular/core, and vite also carry 0-byte packument readmes — the field is broadly decoupled from the tarball.
+npm package-page fixes; no product code changes. The npm page for ≤0.20.1 showed an empty README even though the README shipped inside every tarball (44.6 kB, verified). Root cause, established live across two republish attempts (0.20.2 tarball publish, 0.20.3 directory publish — the readme stayed 0 bytes both times): the registry `readme` field the page renders is a standalone packument field, set when the package was created and never touched by publishing. It is updated directly through the registry API (a maintainer script, #364). For scale: typescript, @angular/core, and vite also carry 0-byte packument readmes — the field is broadly decoupled from the tarball.
 
 ### Fixed — packaging
 - **README headline now leads with the decided positioning** ("Shared Fleet Memory for AI Agents"); the retired "Self-Learning Memory" opener no longer fronts the npm surface.
 - **repository URL** remains `github.com/gamaze-labs/hicortex` (public mirror) — republish carries it to the registry metadata.
-- **`scripts/update-npm-readme.sh`** — direct registry readme update (GET packument → replace `readme` from the local README.md → PUT on the current Couch-style revision, with a pre-write backup and post-write verification). The mechanism that actually changes the npm page; publishing cannot, so it is not wired into the release workflow — run it whenever the README changes materially.
+- **A maintainer script for the package page** — direct registry readme update (GET packument → replace `readme` from the local README.md → PUT on the current Couch-style revision, with a pre-write backup and post-write verification). The mechanism that actually changes the npm page; publishing cannot, so it is not wired into the release workflow — run it whenever the README changes materially.
 
 ## [0.20.2] — 2026-09-09
 
@@ -431,7 +441,7 @@ The console account menu (#365), the stdio MCP entry point for registry clients 
 
 ### Changed — release tooling (#377)
 - **CI publishes the package from its directory** (`npm publish .`) instead of publishing the packed tarball — directory publish is what renders the README on the npm package page; tarball publishes left the page blank even though every tarball contained the README. `npm pack` remains in the workflow as the artifact smoke test.
-- **The pre-promotion README gate now checks the published tarball** (`scripts/verify-npm-readme.sh`): `package/README.md` present, at least 1 kB, and its first line matching the repo README's first line. The previous check read the registry `readme` metadata field, which is decoupled from rendering (several major packages carry an empty field with a perfectly rendered page), so it could never pass reliably.
+- **The pre-promotion README gate now checks the published tarball** (a maintainer script): `package/README.md` present, at least 1 kB, and its first line matching the repo README's first line. The previous check read the registry `readme` metadata field, which is decoupled from rendering (several major packages carry an empty field with a perfectly rendered page), so it could never pass reliably.
 - **The release flow now gates both halves of the README users see:** a post-publish tarball check in CI (with retries for registry metadata lag) and a human rendered-page check at promotion — the page itself is not scriptable from CI.
 
 ### Added — stdio MCP + registry listing (#375)
@@ -675,7 +685,7 @@ First public release since 0.15.3. The 0.16.x versions below (one-model refactor
 ### Changed
 - **`lessonsLimit` is configurable (default 10, was hardcoded 20).** Lessons injected into an agent's session-start context are now capped at 10 by default — a focused, domain-relevant digest (~500-600 tokens) instead of a ~1000-token dump. Tunable via `config.lessonsLimit` (positive integer; bad values fail soft to 10). Lessons are ranked per session by project/domain affinity + recency + strength + access, so each session sees its own most-relevant slice.
 - **Reflection prompt tightened — generalizable principles only.** The nightly reflection prompt now carries an explicit generality bar: a lesson must be a transferable operating principle, NOT an incident report, changelog entry, one-event fact, or tool/name-specific recipe. Specifics get abstracted out of the lesson text (into `source_pattern` only). Stops the noise at the source — a corpus audit had found ~15% of generated "lessons" were incident notes mislabeled as lessons.
-- **Telemetry: per-run `lessonsGenerated` field.** The nightly telemetry ping now **collects** how many lessons the reflection stage created *this run* (server mode only), distinct from the existing `lessons` corpus total — which drifts too slowly via decay/prune to reveal a sudden drop. The field is omitted (not 0) when reflection was skipped (e.g. endpoint offline, #232 fail-soft) so a down endpoint is distinguishable from an over-tight prompt in the raw telemetry rows. Surfacing it in the admin aggregate is a separate follow-up (touches `web/`, which auto-deploys).
+- **Telemetry: per-run `lessonsGenerated` field.** The nightly telemetry ping now **collects** how many lessons the reflection stage created *this run* (server mode only), distinct from the existing `lessons` corpus total — which drifts too slowly via decay/prune to reveal a sudden drop. The field is omitted (not 0) when reflection was skipped (e.g. endpoint offline, #232 fail-soft) so a down endpoint is distinguishable from an over-tight prompt in the raw telemetry rows. Surfacing it in the admin aggregate is a separate follow-up (a website change, which deploys on its own).
 
 ### Notes
 - One-time corpus cull (manual, server-side, not code): ~16 mislabeled lessons reclassified to `episode`/`decision` or merged, cleaning the existing lessons channel to match the new prompt's bar. No data lost — reclassified rows stay in the store as base memories, just out of the lessons injection channel.
@@ -688,7 +698,7 @@ First public release since 0.15.3. The 0.16.x versions below (one-model refactor
 - **`distillFallback` removed.** With one model there's nothing to fall back to; the `distillFallback` config key, the `resolveDistillFallback` function, the `distillFallbackMode` variable, and the mcp-server abort branch are all deleted. Remote-endpoint failures now 503 (strict mode) and retry next run — quality-first, no silent downgrade.
 
 ### Removed
-- **Per-tier test files.** `tests/classify-tier.test.ts` (254 lines, the classify tier), `tests/models-block.test.ts` (388 lines, the `models` block normalization), and `tests/llm-ratelimit.test.ts` (tested `completeWithOverride`'s per-client rate-limiting; `completeWithOverride` is gone, so the regression scenario is structurally impossible). A minimal test was added to verify the module-level rate-limiter map exists and is shared across LlmClient instances.
+- **Per-tier test files.** one file per tier — classify (254 lines), the `models` block normalization (388 lines), and the LLM client's rate limit (tested `completeWithOverride`'s per-client rate-limiting; `completeWithOverride` is gone, so the regression scenario is structurally impossible). A minimal test was added to verify the module-level rate-limiter map exists and is shared across LlmClient instances.
 
 ### Fixed
 - **`detectChunkSize` silent-truncation fix.** `detectChunkSize` now derives chunk size from the resolved `numCtx` parameter (default 8192) instead of the model's advertised `context_length` — the request and chunker agree by construction, preventing the #228 class of bug where ollama silently truncated distillation on all-ollama installs. The function signature changed to accept `numCtx`; callers pass the resolved config value.
@@ -1149,13 +1159,13 @@ An initial implementation captured via the `agent_end` hook with a local pending
     sha256, extracts to `~/.hicortex/pro/`, dynamic-imports and activates.
   - Fails soft — if Pro download/load/activation fails, OSS defaults apply
     and the host keeps running without a crash.
-- **Pro tarball distribution endpoints** on the license API (`web/api/app.py`):
+- **Pro tarball distribution endpoints** on the license API:
   - `GET /api/pro/meta` — returns `{ version, sha256, url }` for the latest
     Pro release. Requires a valid paid license key.
   - `GET /api/pro/download?v=<version>` — streams the tarball with Bearer auth
     and rate limiting (10/min per IP).
   - Path-traversal protection on version string + resolved-path containment check.
-- **Release tooling** — `scripts/release-pro.sh` builds, packs, and (optionally)
+- **Release tooling** — the release script builds, packs, and (optionally)
   deploys Pro tarballs to the VPS.
 
 ### Changed

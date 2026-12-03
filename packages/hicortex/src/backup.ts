@@ -491,7 +491,7 @@ function appendTree(entries: TarEntry[], absDir: string, relRoot: string): void 
 
 // (Extraction of a backup artifact is intentionally NOT in this module: the
 // restore path is manual for Phase 0 (spec §8) and tested directly via
-// tar-stream's extract() in tests/backup.test.ts. A future `hicortex restore`
+// tar-stream's extract() in a unit test. A future `hicortex restore`
 // command would grow its own module; packaging + extraction don't belong
 // together — one writes artifacts, the other consumes them.)
 

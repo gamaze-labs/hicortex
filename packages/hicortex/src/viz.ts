@@ -15,7 +15,7 @@
  * 2. readVizHtml — loads the self-contained visualization page from
  *    assets/viz.html at request time. The asset sits next to src/ and dist/
  *    (siblings), so `../assets/viz.html` resolves from both the compiled
- *    output (dist/viz.js) and the TypeScript source (tests/tsx).
+ *    output (dist/viz.js) and the TypeScript source.
  *
  * 3. vendorHandler — serves the pinned renderer bundles from assets/vendor/
  *    (#139: three.js / 3d-force-graph / force-graph, see

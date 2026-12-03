@@ -27,7 +27,7 @@ Auto-detects your environment, configures one LLM (Ollama, the Claude CLI, or an
 
 **Or install with your agent:** paste one prompt to your AI agent and answer its questions in the conversation — the agent runs `init plan` (read-only: what the installer found and what it asks), relays the questions one at a time, installs with `init apply --answers <file>`, and proves the result with `hicortex doctor`. Nothing is chosen on your behalf and secrets never touch a command line. The agent's instructions are in [docs/agent-install.md](docs/agent-install.md).
 
-For multi-machine setups, point thin clients at a shared server — no local DB or LLM on the clients:
+For multi-machine setups, point thin clients at a shared server — no local DB or LLM on the clients, and capture stays automatic on every machine (each client schedules its own capture-only nightly):
 
 ```bash
 npx @gamaze/hicortex init --server https://your-server.example.com

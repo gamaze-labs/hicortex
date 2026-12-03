@@ -47,8 +47,8 @@ function rowToMemory(row: Record<string, unknown>): Memory {
  *   - null/undefined/non-string/blank → 'standard' (the v27 contract);
  *   - a legacy-vocabulary-looking value WITHOUT space-id shape (uppercase
  *     like 'WORK'/'PERSONAL', punctuation, whitespace — shape =
- *     isValidAgentId, the one id namespace) → 'standard' (pinned by
- *     tests/privacy-migration.test.ts);
+ *     isValidAgentId, the one id namespace) → 'standard' (pinned by a
+ *     unit test);
  *   - a VALID-SHAPED id in `known` → itself (the stamp survives the boundary);
  *   - a valid-shaped id NOT in `known` → THROW.
  *

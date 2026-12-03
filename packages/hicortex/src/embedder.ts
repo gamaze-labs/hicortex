@@ -120,7 +120,7 @@ export async function embedBatch(texts: string[]): Promise<Float32Array[]> {
  * load inside its own latency budget — the 1s client hook budget blows and
  * that turn silently loses recall.
  *
- * Contract (unit-pinned in tests/embedder-warm.test.ts):
+ * Contract (pinned by a unit test):
  *   - fires exactly ONE embed call ("warmup"), NEVER awaited — returns
  *     synchronously so boot/listen is never blocked;
  *   - a failing warm-up is logged once (console.warn) and swallowed —

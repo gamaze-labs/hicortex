@@ -17,7 +17,7 @@
  * every process scores with exactly these constants.
  *
  * Every value below equals the default the code shipped the day this module
- * was introduced (verified by tests/calibration.test.ts) — an install that
+ * was introduced (verified by a unit test) — an install that
  * never set the old config keys sees byte-identical behavior. The old keys
  * are warned as RELEASE-MANAGED at the config boundary (config-read.ts) so
  * the removal is never silent.
