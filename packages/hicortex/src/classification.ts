@@ -351,7 +351,7 @@ export function deriveIntakeSpace(
 ): MemoryPrivacy {
   for (const space of spaces) {
     if (isArchivedSpace(space)) continue;
-    if (matchesConfidentialPath(signals?.workspacePath, space.paths)) return space.id;
+    if (matchesConfidentialPath(signals?.workspacePath, space.paths) || matchesConfidentialPath(signals?.originPath, space.paths)) return space.id;
   }
   for (const space of spaces) {
     if (isArchivedSpace(space)) continue;
@@ -421,6 +421,8 @@ export interface IntakeWorkspaceSignals {
   /** The delivery's workspace path (wire `workspace_path`). Null/absent when
    *  unknown — never invented client-side. */
   workspacePath?: string | null;
+  /** #843: the original folder (wire `workspace_origin`) when `workspacePath` is a linked git worktree's translated main-worktree path. A space path pattern matches if EITHER path does. */
+  originPath?: string | null;
   /**
    * #614: the relayed marker content (wire `client_marker`) — the trimmed
    * first line of `.hicortex-confidential` at the workspace or an ancestor

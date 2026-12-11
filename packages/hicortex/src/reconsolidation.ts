@@ -152,12 +152,6 @@ const REWRITE_PER_TRIGGER_SLACK_CHARS = 500;
 /** The code-defined status vocabulary (see module doc). Not user-configurable. */
 export type MemoryStatus = "superseded" | "retracted" | "corrected" | "absorbed";
 
-/**
- * Statuses that demote a memory's ranking score (retrieval.ts findDemotedIds).
- * 'corrected' is deliberately absent — see module doc.
- */
-export const DEMOTED_STATUSES: readonly [MemoryStatus, MemoryStatus] = ["superseded", "retracted"];
-
 /** structural subset of consolidate.BudgetTracker (avoids an import cycle). */
 export interface StageBudget {
   readonly exhausted: boolean;
@@ -238,7 +232,7 @@ export type ReconsolidationStageResult = NonNullable<
  * keyed on the existing taxonomy the code already trusts (facts are
  * rewritten; decisions/plans/experiences are history, marked only).
  */
-export function isFactShapedTarget(mem: { memory_type: string; content: string }): boolean {
+function isFactShapedTarget(mem: { memory_type: string; content: string }): boolean {
   return mem.memory_type === "knowledge" || mem.content.includes("[Facts Learned]");
 }
 
@@ -637,7 +631,7 @@ export const absorbTrigger: (db: Database.Database, triggerId: string) => void =
  * Must run inside a transaction (the caller pre-computes the embedding
  * asynchronously, outside the sync transaction).
  */
-export function replaceMemoryVector(
+function replaceMemoryVector(
   db: Database.Database,
   memoryId: string,
   embedding: Float32Array,
@@ -656,7 +650,7 @@ export function replaceMemoryVector(
  * Must run inside a transaction; no-op on a memory that is not currently
  * absorbed (never resurrects an already-live row, never duplicates an FTS row).
  */
-export function unabsorbTrigger(db: Database.Database, triggerId: string, embedding: Float32Array): void {
+function unabsorbTrigger(db: Database.Database, triggerId: string, embedding: Float32Array): void {
   const mem = storage.getMemory(db, triggerId);
   if (!mem || mem.status !== "absorbed") return;
   const rid = storage.memoryRowid(db, triggerId);
@@ -696,7 +690,7 @@ export function getMemoryHistory(db: Database.Database, memoryId: string): Memor
     .all(memoryId) as MemoryHistoryRow[];
 }
 
-export function getHistoryRow(db: Database.Database, historyRowId: number): MemoryHistoryRow | null {
+function getHistoryRow(db: Database.Database, historyRowId: number): MemoryHistoryRow | null {
   return (db
     .prepare("SELECT * FROM memory_history WHERE id = ?")
     .get(historyRowId) as MemoryHistoryRow | undefined) ?? null;

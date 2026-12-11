@@ -31,9 +31,11 @@
  * CC session, and a broken /identity fetch must never blank the whole output.
  */
 
+import { resolveMainWorkspace } from "./workspace-root.js";
 import { readFileSync } from "node:fs";
 import { join, basename } from "node:path";
 import { homedir } from "node:os";
+import { fetchNoRedirect, RedirectedError } from "./request.js";
 import {
   handleIdentityGet,
   resolveAgentIdentity,
@@ -47,6 +49,7 @@ import { lessonsLimit } from "./features.js";
 import { getLessonSelector } from "./extensions.js";
 import { loadState } from "./state.js";
 import { hicortexHome } from "./paths.js";
+import { sessionGate, type SessionGateDeps } from "./exclusion-session-gate.js";
 import { canonicalizeProject, parseProjectAliases } from "./project-canonicalize.js";
 import type { ModuleIndex } from "./types.js";
 
@@ -152,7 +155,8 @@ export function deriveHookProject(
 
 /**
  * #600: the workspace-scoped agent id a CC client sends on its read calls —
- * the SANITIZED basename of the session's working directory (the workspace
+ * the SANITIZED basename of the session's working directory (#843: of the
+ * translated main-worktree path for a linked git worktree) (the workspace
  * folder name IS the agent name, the same basename `project` is derived
  * from; no precedence chain, no configured-name override). The server's
  * confidential-circle gate matches rostered BARE ids
@@ -163,7 +167,10 @@ export function deriveHookProject(
  * agree on the id grammar by construction.
  */
 export function workspaceAgentId(cwd: string): string | null {
-  return sanitizeAgentId(basename(cwd));
+  // #843: a linked git worktree is the same agent as the project it was created
+  // from (its translated main-worktree path); every other folder, subfolders of
+  // a checkout included, keeps its own name.
+  return sanitizeAgentId(basename(resolveMainWorkspace(cwd)));
 }
 
 /**
@@ -193,10 +200,10 @@ async function fetchLessonsBlock(cfg: ResolvedConfig, cwd: string = process.cwd(
   const url = agent
     ? `${cfg.serverUrl}/lessons?agent=${encodeURIComponent(agent)}`
     : `${cfg.serverUrl}/lessons`;
-  const resp = await fetch(url, {
+  const resp = await fetchNoRedirect(url, {
     headers: authHeaders(cfg.authToken),
     signal: AbortSignal.timeout(3000),
-  });
+  }, { base: cfg.serverUrl });
   if (!resp.ok) return null;
   const data = await resp.json() as LessonsResponse;
 
@@ -435,10 +442,10 @@ async function fetchIdentityBlock(cfg: ResolvedConfig, cwd: string = process.cwd
   const url = id
     ? `${cfg.serverUrl}/identity?agent=${encodeURIComponent(id)}`
     : `${cfg.serverUrl}/identity`;
-  const resp = await fetch(url, {
+  const resp = await fetchNoRedirect(url, {
     headers: authHeaders(cfg.authToken),
     signal: AbortSignal.timeout(3000),
-  });
+  }, { base: cfg.serverUrl });
   if (!resp.ok) return null;
   const data = await resp.json() as IdentityResponse;
 
@@ -459,16 +466,27 @@ async function fetchIdentityBlock(cfg: ResolvedConfig, cwd: string = process.cwd
  * agent id both fetches send; the optional parameter is the test seam,
  * mirroring buildHookRequest.
  */
-export async function fetchLessonsIdentity(cwd: string = process.cwd()): Promise<string | null> {
+export async function fetchLessonsIdentity(cwd: string = process.cwd(), gateDeps: SessionGateDeps = {}): Promise<string | null> {
   const cfg = resolveConfig();
   if (!cfg) return null;
+
+  // #833: an excluded session (or one the hook cannot judge) gets nothing and
+  // sends nothing — the gate comes before either fetch.
+  if ((await sessionGate(cfg, cwd, { onRedirect: reportRedirectStatusOnce, ...gateDeps })) !== "proceed") return null;
 
   // Independent fail-soft: each branch degrades to null without affecting the
   // other. Promise.all runs them concurrently — each carries its own 3 s
   // timeout, so worst-case latency stays ~3 s, not ~6 s (spec §7).
+  // #752's addendum: a refused redirect is the one fail-soft failure the
+  // user must hear about — otherwise an address that quietly redirects
+  // silently costs the session its lessons and identity. STDERR (stdout can
+  // be taken into the model's context by the harness), the reason and the
+  // STATUS only: never the Location value, never the final address. Once
+  // per run — the hook process is per session start, and both fetches share
+  // the one line.
   const [identityBlock, lessonsBlock] = await Promise.all([
-    fetchIdentityBlock(cfg, cwd).catch(() => null),
-    fetchLessonsBlock(cfg, cwd).catch(() => null),
+    fetchIdentityBlock(cfg, cwd).catch(reportRedirectOnce),
+    fetchLessonsBlock(cfg, cwd).catch(reportRedirectOnce),
   ]);
 
   const blocks = [identityBlock, lessonsBlock].filter((b): b is string => b !== null && b !== "");
@@ -476,8 +494,21 @@ export async function fetchLessonsIdentity(cwd: string = process.cwd()): Promise
   return blocks.join("\n\n");
 }
 
-/** Backcompat alias (#264). */
-export const fetchLessonsContext = fetchLessonsIdentity;
+/** The #752 addendum's one-line refusal reason, once per hook run (see
+ *  fetchLessonsIdentity). Any other failure stays silent, as it always was. */
+let warnedRedirectThisRun = false;
+function reportRedirectStatusOnce(status: number): void {
+  if (warnedRedirectThisRun) return;
+  warnedRedirectThisRun = true;
+  process.stderr.write(
+    `[hicortex] lessons and identity were not loaded: the server address answered with a redirect (status ${status}).\n`,
+  );
+}
+function reportRedirectOnce(err: unknown): null {
+  if (err instanceof RedirectedError) reportRedirectStatusOnce(err.status);
+  return null;
+}
+
 /** Backcompat aliases (#264) for the renamed symbols. */
 export const renderContextBlock = renderIdentityBlock;
 export const gateAndRenderContext = gateAndRenderIdentity;

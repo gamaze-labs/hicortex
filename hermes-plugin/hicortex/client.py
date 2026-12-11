@@ -33,6 +33,40 @@ def _origin(url: str) -> Tuple[Optional[str], Optional[int]]:
         return (url, None)
 
 
+def _display_origin(url: str) -> str:
+    """#752 part B, fix round 1: what a refusal may SAY about the configured
+    address — its ORIGIN (scheme://host[:port]) and NOTHING else. The
+    configuration stores the address verbatim and validates nothing, so the
+    raw value can carry a path, a query or a user:password@ part; echoing it
+    would ride a credential hidden there into the log and into the error the
+    tool dispatcher hands back to the model. The port stays AS WRITTEN (an
+    explicit :80 is the operator's spelling, not a secret). An address that
+    does not parse is named without being echoed — a fixed phrase, nothing of
+    the string repeated."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return "the configured server address"
+    if not parsed.scheme or not parsed.netloc:
+        return "the configured server address"
+    # netloc keeps userinfo; rebuild from the host as written. parsed.hostname
+    # strips the brackets off an IPv6 literal — put them back, or the port
+    # would read as part of the address.
+    host = parsed.hostname
+    if not host:
+        return "the configured server address"
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return "the configured server address"
+    rendered = f"{parsed.scheme}://{host}"
+    if port is not None:
+        rendered += f":{port}"
+    return rendered
+
+
 class _AuthStrippingRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Strip ``Authorization`` on any redirect that leaves the original origin.
 
@@ -51,10 +85,31 @@ class _AuthStrippingRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
-# Shared opener: urllib's defaults plus the auth-stripping redirect handler.
-# `urlopen` cannot be used for this — it goes through the process-global
-# default opener, which we must not reconfigure from inside a plugin.
+class _RefusingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """#752 part B: a redirect is REFUSED — for any 3xx this hands back no
+    follow-up request, so urllib raises and ``_request`` turns that into the
+    plugin's own failure (never a success with a stranger's answer, never a
+    bare 3xx a caller might take for an answer).
+
+    urllib never re-sends a POST body on a 307/308, but it DOES follow: a POST
+    answered 301/302/303 silently became a bodyless GET, and the caller
+    received whatever the redirect target answered as if it were the server's
+    — a proxy in front of the server could make a write look done. Only
+    ``health()`` keeps following (the coordinator's ruling, same as the Node
+    side), and only through the auth-stripping opener above."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# Shared openers. `_OPENER` follows (health only) with the auth-stripping
+# handler — the strip stays exactly as it is: it costs nothing and it defends
+# the one call that still follows. `_NO_REDIRECT_OPENER` refuses: every data
+# GET and every POST rides it. `urlopen` cannot be used for either — it goes
+# through the process-global default opener, which we must not reconfigure
+# from inside a plugin.
 _OPENER = urllib.request.build_opener(_AuthStrippingRedirectHandler)
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_RefusingRedirectHandler)
 
 
 class HicortexClient:
@@ -85,13 +140,16 @@ class HicortexClient:
             global _cleartext_warned
             if not _cleartext_warned:
                 _cleartext_warned = True
+                # The ORIGIN of the configured address only (#752): the raw
+                # value can carry a path, a query or a user:password@ part —
+                # nothing of that belongs in a log. Same rule as the refusal.
                 logger.warning(
                     "hicortex: %s uses plain http:// on a non-loopback host "
                     "while an auth token is set — the token and every prompt "
                     "sent for recall cross the network in cleartext. Use "
                     "https://, or keep the server on a trusted private "
                     "network. (This warning fires once per process.)",
-                    self.base_url,
+                    _display_origin(self.base_url),
                 )
         self.timeout = timeout
 
@@ -126,18 +184,49 @@ class HicortexClient:
         url: str,
         data: Optional[bytes] = None,
         timeout: Optional[float] = None,
+        follow_redirects: bool = False,
     ) -> tuple[int, Any]:
         """Perform a request; returns (status_code, parsed_response) with HTTP
-        errors converted to statuses (never raised)."""
+        errors converted to statuses (never raised) — EXCEPT a redirect
+        (#752 part B): any 3xx is refused and raised as RuntimeError on the
+        path the plugin already uses for an unreachable server (a tool answers
+        its error surface; the per-turn prefetch stays fail-soft and silent).
+        ``follow_redirects`` is health()'s alone, the coordinator's ruling."""
         req = urllib.request.Request(url, data=data, headers=self._headers(), method=method)
+        opener = _OPENER if follow_redirects else _NO_REDIRECT_OPENER
         try:
-            with _OPENER.open(req, timeout=timeout or self.timeout) as resp:
+            with opener.open(req, timeout=timeout or self.timeout) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
+            if 300 <= e.code < 400:
+                # ONE log line: the ORIGIN of the configured address and the
+                # status ONLY (fix round 1: the raw base can carry a path, a
+                # query or userinfo — the origin is all a refusal may say).
+                # The Location value is chosen by whoever answered and can
+                # carry anything — never logged, never in the error, never
+                # shown to the model.
+                shown = _display_origin(self.base_url)
+                logger.warning(
+                    "hicortex: the configured server address %s answered with "
+                    "a redirect (status %s) — refused. Set the server address "
+                    "to the final address.",
+                    shown,
+                    e.code,
+                )
+                raise RuntimeError(
+                    f"the configured server address {shown} answered "
+                    f"with a redirect (status {e.code}); set the server "
+                    "address to the final address"
+                ) from None
             return e.code, self._parse_http_error(e)
 
-    def _get(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
-        status, parsed = self._get_with_status(path, params)
+    def _get(
+        self,
+        path: str,
+        params: Optional[dict[str, Any]] = None,
+        follow_redirects: bool = False,
+    ) -> Any:
+        status, parsed = self._get_with_status(path, params, follow_redirects=follow_redirects)
         if status >= 400:
             err = parsed.get("error") if isinstance(parsed, dict) else None
             raise RuntimeError(f"HTTP {status}: {err or 'request failed'}")
@@ -159,16 +248,23 @@ class HicortexClient:
         path: str,
         params: Optional[dict[str, Any]] = None,
         timeout: Optional[float] = None,
+        follow_redirects: bool = False,
     ) -> tuple[int, Any]:
         """GET returning (status_code, parsed_response) — unlike ``_get``, an
         HTTP error is returned as a status, not raised. Needed where the caller
-        must tell a 404 apart from other failures (old-server guards)."""
-        return self._request("GET", self._build_url(path, params), None, timeout)
+        must tell a 404 apart from other failures (old-server guards). A
+        redirect is still refused (#752 part B) unless ``follow_redirects``."""
+        return self._request(
+            "GET", self._build_url(path, params), None, timeout, follow_redirects
+        )
 
     # -- endpoints ------------------------------------------------------------
 
     def health(self) -> dict[str, Any]:
-        return self._get("/health")
+        # The ONE call that follows a redirect (#752 part B, the coordinator's
+        # ruling): a liveness probe carries nothing, and an http→https proxy
+        # in front of the server is a normal deployment.
+        return self._get("/health", follow_redirects=True)
 
     def search(
         self,

@@ -1168,7 +1168,7 @@ export async function runDedup(options: DedupOptions = {}): Promise<DedupReport>
 // of which era merged it.
 
 /** Escape SQL LIKE wildcards — session ids (e.g. Hermes) can contain "_"/"%". */
-export function escapeLikeSessionId(s: string): string {
+function escapeLikeSessionId(s: string): string {
   return s.replace(/[\\%_]/g, (m) => "\\" + m);
 }
 

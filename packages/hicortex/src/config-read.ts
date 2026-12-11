@@ -215,12 +215,16 @@ const IGNORED_CONFIG_KEYS = [
  * Config keys REMOVED by the #405 budget simplification, each mapped to its
  * replacement (or "removed" when there is none). The old single 0.16.8-style
  * message does not fit — every key here needs to name where its job went.
- * Warned at the config boundary alongside the 0.16.8 keys above.
+ * Warned at the config boundary alongside the 0.16.8 keys above. The
+ * `consolidateMaxLlmCalls` rename alias joined this list when its stated
+ * one-release window closed: it sets nothing now, and the warning names
+ * `nightlyLlmCallBudget` as the key to set instead.
  */
 const REMOVED_CONFIG_KEYS: Record<string, string> = {
   reconsolidationMaxMinutes: "removed — the ONE run deadline (nightlyTimeBudgetMinutes) bounds the stage",
   reconsolidationMaxCalls: "removed — the ONE call budget (nightlyLlmCallBudget) caps all stages",
   supersessionMaxCalls: "removed — the ONE call budget (nightlyLlmCallBudget) caps all stages",
+  consolidateMaxLlmCalls: "removed — renamed nightlyLlmCallBudget; set that key instead",
   dedupNightlyMaxMerges: "removed — the run deadline (nightlyTimeBudgetMinutes) bounds nightly merges",
   classifyMaxTokens: "removed — maxTokens is the single output ceiling for every call",
   llmBreakerThreshold: "removed — the breaker threshold is a constant (3)",

@@ -17,7 +17,9 @@
  */
 
 import { resolveConfig, workspaceAgentId } from "./learnings-identity.js";
+import { sessionGate, type SessionGateDeps } from "./exclusion-session-gate.js";
 import { isPureWrapperPrompt } from "./wrapper-prompt.js";
+import { fetchNoRedirect } from "./request.js";
 import { basename } from "node:path";
 
 const FETCH_TIMEOUT_MS = 1000;
@@ -83,6 +85,53 @@ export function buildHookRequest(
   return body;
 }
 
+/**
+ * POST /recall-index and answer the block to inject (null when nothing).
+ * #752: exported as the hook's one request path so the redirect refusal is
+ * tested against the real code (the CLI wrapper only reads stdin and prints).
+ */
+export async function postRecallIndex(
+  cfg: NonNullable<ReturnType<typeof resolveConfig>>,
+  body: ReturnType<typeof buildHookRequest>,
+): Promise<string | null> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (cfg.authToken) headers["Authorization"] = `Bearer ${cfg.authToken}`;
+
+  const resp = await fetchNoRedirect(`${cfg.serverUrl}/recall-index`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  }, { base: cfg.serverUrl });
+  if (!resp.ok) return null;
+
+  const data = (await resp.json()) as { block?: string | null };
+  if (typeof data.block === "string" && data.block.trim() !== "") {
+    return data.block;
+  }
+  return null;
+}
+
+/**
+ * One hook run's output: the block to print, or null (nothing to print). #833:
+ * the excluded-list gate comes BEFORE any request — for an excluded session
+ * (or one the hook cannot judge) neither the prompt, the cwd nor the session
+ * id is sent, and nothing is printed. Both events are gated (UserPromptSubmit
+ * and the SessionStart reset). Exported so the whole path is testable without
+ * stdin.
+ */
+export async function recallHookOutput(
+  cfg: NonNullable<ReturnType<typeof resolveConfig>>,
+  payload: HookPayload,
+  cwd: string = process.cwd(),
+  deps: SessionGateDeps = {},
+): Promise<string | null> {
+  const body = buildHookRequest(payload, cwd);
+  if (!body) return null;
+  if ((await sessionGate(cfg, cwd, deps)) !== "proceed") return null;
+  return postRecallIndex(cfg, body);
+}
+
 export async function runRecallHook(): Promise<void> {
   const cfg = resolveConfig();
   if (!cfg) return;
@@ -94,22 +143,8 @@ export async function runRecallHook(): Promise<void> {
     return;
   }
 
-  const body = buildHookRequest(payload);
-  if (!body) return;
-
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (cfg.authToken) headers["Authorization"] = `Bearer ${cfg.authToken}`;
-
-  const resp = await fetch(`${cfg.serverUrl}/recall-index`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  if (!resp.ok) return;
-
-  const data = (await resp.json()) as { block?: string | null };
-  if (typeof data.block === "string" && data.block.trim() !== "") {
-    process.stdout.write(data.block + "\n");
+  const block = await recallHookOutput(cfg, payload);
+  if (block !== null) {
+    process.stdout.write(block + "\n");
   }
 }

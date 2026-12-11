@@ -1,12 +1,20 @@
 # Contributing to Hicortex
 
-Thanks for your interest in contributing! Hicortex is source-available under
-the [PolyForm Noncommercial License 1.0.0](LICENSE) — it is not open source in
-the OSI sense. Noncommercial use is free; commercial use requires a license
-(see [COMMERCIAL.md](COMMERCIAL.md)). Maintained by
+Hicortex is source available under the
+[Hicortex License 1.0](LICENSE) together with the
+[Edition and License Key Terms](EDITION-TERMS.md) — use is free within the
+limits of the free editions. Maintained by
 [Gamaze](https://hicortex.gamaze.com).
 
+**Code contributions are not accepted at the moment.** Anyone may open an
+issue on the public repository to report a bug or suggest a feature. Issues
+are not a support channel, and there is no promise of a response or of
+action.
+
 ## How to contribute
+
+> Not in effect yet. The steps below describe how contributions will work
+> once the contribution terms exist.
 
 1. **Open an issue first** for non-trivial changes — describe the problem and
    the proposed approach. We'd rather align on direction before you spend time
@@ -36,8 +44,8 @@ Build the package before opening a PR:
 cd packages/hicortex && npm install && npm run build
 ```
 
-The project's test suite runs in the maintainers' CI; it is not part of this
-repository.
+The project's test suite is not part of the public repository; the maintainers
+run it before every release.
 
 ## What we accept
 
@@ -60,6 +68,7 @@ security problems.
 
 ## License
 
-By contributing, you agree that your contributions are accepted under the
-project's license, the [PolyForm Noncommercial License 1.0.0](LICENSE). For
-commercial licensing terms, see [COMMERCIAL.md](COMMERCIAL.md).
+Hicortex is licensed under the [Hicortex License 1.0](LICENSE) with the
+[Edition and License Key Terms](EDITION-TERMS.md). The license provides that
+contributions are governed by the licensor's contribution terms; those terms
+do not exist yet, and until they do, contributions are not accepted.

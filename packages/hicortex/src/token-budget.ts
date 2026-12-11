@@ -63,11 +63,6 @@ export function initTokenBudget(stateDir: string, configCap: unknown): void {
   }
 }
 
-/** The resolved monthly cap (0 = unlimited / enforcement off). */
-export function getTokenCap(): number {
-  return cap;
-}
-
 /**
  * Pre-call check for /distill: refuse (429) when the tenant is already at/over
  * the monthly cap. Reuses `shouldThrottleTokens(cap, period, 0)` — lastRunTokens

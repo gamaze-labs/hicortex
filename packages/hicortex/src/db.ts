@@ -998,6 +998,23 @@ const MIGRATIONS: Migration[] = [
       );
     },
   },
+  {
+    version: 30,
+    name: "queue_workspace_origin",
+    up: (db) => {
+      // #843 — a linked git worktree is delivered with its translated
+      // main-worktree path as `workspace_path` and its original folder as
+      // `workspace_origin`. The queue keeps the origin so the drain's
+      // excluded-list re-check judges BOTH paths (a segment queued before its
+      // folder was excluded must still be dropped). Nullable, additive,
+      // forward-only: NULL for every earlier row and for every delivery whose
+      // path was not translated. Idempotent: hasColumn-guarded ALTER (the v28
+      // pattern). The memories table is deliberately untouched.
+      if (!hasColumn(db, "distill_queue", "workspace_origin")) {
+        db.exec("ALTER TABLE distill_queue ADD COLUMN workspace_origin TEXT");
+      }
+    },
+  },
 ];
 
 /**

@@ -329,6 +329,11 @@ export interface RecallRetrieveFactory {
 
 export interface RecallIndexDeps {
   db: Database.Database;
+  /** The caller is on the excluded list (#833): everything before retrieval runs
+   *  as for any caller (validation, reset, the wrapper and short-prompt answers,
+   *  the turn counter); then the answer is the silent-turn shape with no search,
+   *  no recording and no exposure. */
+  excluded?: boolean;
   registry: SessionRecallRegistry;
   /** Search closure. `sessionId` is forwarded so the closure resolves/updates
    *  the session-intent centroid and passes a blended query vector into
@@ -572,6 +577,7 @@ export async function handleRecallIndex(
   const noveltySlots = resolveNoveltyFloorSlots(deps.options?.noveltyFloorSlots, maxItems);
 
   const turn = deps.registry.beginTurn(sessionId);
+  if (deps.excluded) return { status: 200, body: { block: null, shown: [], turn } };
 
   // Optional client-side scoping (F1 + #203): project + mission_domains (soft
   // affinity) ride the body and are pushed into retrieval. project is cwd-

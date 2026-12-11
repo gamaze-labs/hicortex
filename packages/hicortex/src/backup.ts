@@ -17,9 +17,18 @@
  *   - `context/` (legacy)      — additive fallback (identity-store.ts migrate)
  *   - `state.json`             — cursors/tier/timestamps (state.ts)
  *   - `capture-cursors.json`   — per-session capture positions (capture-cursors.ts)
+ *   - `checkin.json`           — the licence check-in's installation identifier
+ *                                and last-outcome record (checkin-store.ts), so a
+ *                                restored install keeps its identity against the
+ *                                key's sharing limit
  *
  * Excluded by design:
  *   - `config.json`            — secrets (authToken/llmApiKey); re-creatable via init
+ *   - `lease.json`             — the license store is bound to the configuration's key, and the
+ *                                configuration file is itself excluded as a secret: the service
+ *                                issues the store again at the first check-in after the key is
+ *                                entered again. An air-gapped installation re-imports its lease
+ *                                file after a restore, so that file must be kept (#688 step 4).
  *   - `backups/`               — output dir (never back up the backups)
  *   - logs (`nightly.log`, `server*.log`) — re-creatable, noisy, not data
  *   - `models/`                — embedder cache (re-downloadable)
@@ -34,18 +43,21 @@
 import { execFile, type ExecFileException } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
+  chmodSync,
   createReadStream,
   createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   type ReadStream,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createGzip } from "node:zlib";
 import { pack as tarPack } from "tar-stream";
 import type Database from "better-sqlite3";
@@ -151,12 +163,6 @@ export async function createBackup(opts: CreateBackupOptions): Promise<CreateBac
     throw new Error("[hicortex] backup: --stdout is mutually exclusive with --out / backupDir");
   }
 
-  // 1. Snapshot the live DB via the WAL-safe online-backup API (proven at
-  //    dedup.ts:499). Runs concurrently with the live DB — no writer blocking,
-  //    no torn copy. The temp file is cleaned up in `finally` below.
-  const snapshotPath = join(opts.snapshotDir ?? tmpdir(), `hicortex-backup-${randomBytes(6).toString("hex")}.db`);
-  await opts.db.backup(snapshotPath);
-
   let totalBytes = 0;
   let fileCount = 0;
 
@@ -168,56 +174,93 @@ export async function createBackup(opts: CreateBackupOptions): Promise<CreateBac
     : opts.outFile ?? join(opts.outDir ?? join(opts.home, "backups"), `hicortex-${iso}.tar.gz`);
 
   // Prepare the output dir up front so a later mkdirSync failure (permissions,
-  // read-only mount) surfaces BEFORE we spend time tarring — fail loud, early.
-  if (outFile) mkdirSync(dirname(outFile), { recursive: true });
+  // read-only mount) surfaces BEFORE the private snapshot folder exists — a
+  // failure here leaves nothing behind. Fail loud, early. #750: a folder THIS
+  // call creates is 0700 (the archive holds every memory); a folder that
+  // already exists keeps the mode its owner gave it.
+  if (outFile) mkdirSync(dirname(outFile), { recursive: true, mode: 0o700 });
 
-  // 2. Build the entry list (deterministic order for diffable tarballs).
-  const entries: TarEntry[] = [{ name: "hicortex.db", file: snapshotPath }];
-  appendTree(entries, join(opts.home, "identity"), "identity");
-  appendTree(entries, join(opts.home, "context"), "context");
-  pushIfExists(entries, join(opts.home, "state.json"), "state.json");
-  pushIfExists(entries, join(opts.home, "capture-cursors.json"), "capture-cursors.json");
+  // #750: the archive is written to a temporary file of its own in the
+  // destination folder — created EXCLUSIVE with mode 0600 — and renamed into
+  // the final path only when it is complete. The mode is then right whatever
+  // the process's mask and whether or not the target existed (opening an
+  // existing file truncates it and keeps its old mode), and a failed backup
+  // never touches the final path: the old promise "no half-written artifact"
+  // becomes structural.
+  const tmpArtifact = outFile
+    ? join(dirname(outFile), `.${basename(outFile)}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`)
+    : undefined;
 
-  // 3. Pack → gzip → sink (file or stdout). Entries are added SEQUENTIALLY:
-  //    tar-stream writes headers in call order, and concurrent entry() calls
-  //    would interleave headers into a corrupt tar. Each entry streams from disk
-  //    so the DB snapshot (potentially large) is never fully in memory.
-  const packStream = tarPack();
-  const gzip = createGzip();
-  packStream.pipe(gzip);
-  const sink = opts.stdout ? process.stdout : createWriteStream(outFile!);
-  gzip.pipe(sink);
-  gzip.on("data", (chunk: Buffer) => {
-    totalBytes += chunk.length;
-  });
-
-  // Completion signal — DIFFERENT per sink type:
-  //   - File: await the file stream's 'finish' (all bytes flushed to disk) so
-  //     the offsite hook reads a complete, closed file.
-  //   - stdout: process.stdout is a special non-closable stream that NEVER
-  //     emits 'finish', so awaiting it deadlocks. Instead await gzip's 'end'
-  //     (the last compressed byte has been emitted and handed to stdout); the
-  //     OS drains process.stdout asynchronously and Node won't exit while it
-  //     has pending buffered bytes.
-  const sinkFinished = opts.stdout
-    ? new Promise<void>((resolve, reject) => {
-        gzip.on("end", resolve);
-        gzip.on("error", reject);
-        packStream.on("error", reject);
-        // A downstream pipe closing early (--stdout | head, or rclone dying)
-        // emits 'error' (EPIPE) on process.stdout — listen so it rejects cleanly
-        // instead of becoming an uncaughtException (and so we never hang waiting
-        // for gzip 'end' that will never come once the sink has errored).
-        sink.on("error", reject);
-      })
-    : new Promise<void>((resolve, reject) => {
-        sink.on("finish", resolve);
-        sink.on("error", reject);
-        gzip.on("error", reject);
-        packStream.on("error", reject);
-      });
-
+  // 1. Snapshot the live DB via the WAL-safe online-backup API (proven at
+  //    dedup.ts:499). Runs concurrently with the live DB — no writer blocking,
+  //    no torn copy. #750: the snapshot is a copy of EVERY memory, so it lives
+  //    in a PRIVATE folder of the backup's own — mkdtempSync creates it 0700
+  //    whatever the mask, inside the parent the caller named (the operating
+  //    system's temporary folder by default, which every user can list).
+  //    Fix round 1: the folder is created and filled INSIDE the try, so a
+  //    rejected db.backup — or any later failure — reaches the finally that
+  //    removes it; nothing of the database is left on disk, and recurring
+  //    failures do not accumulate copies.
+  let snapshotDir: string | undefined;
   try {
+    snapshotDir = mkdtempSync(join(opts.snapshotDir ?? tmpdir(), "hicortex-backup-"));
+    const snapshotPath = join(snapshotDir, `${randomBytes(6).toString("hex")}.db`);
+    await opts.db.backup(snapshotPath);
+
+    // 2. Build the entry list (deterministic order for diffable tarballs).
+    const entries: TarEntry[] = [{ name: "hicortex.db", file: snapshotPath }];
+    appendTree(entries, join(opts.home, "identity"), "identity");
+    appendTree(entries, join(opts.home, "context"), "context");
+    pushIfExists(entries, join(opts.home, "state.json"), "state.json");
+    pushIfExists(entries, join(opts.home, "capture-cursors.json"), "capture-cursors.json");
+    pushIfExists(entries, join(opts.home, "checkin.json"), "checkin.json");
+
+    // 3. Pack → gzip → sink (file or stdout). Entries are added SEQUENTIALLY:
+    //    tar-stream writes headers in call order, and concurrent entry() calls
+    //    would interleave headers into a corrupt tar. Each entry streams from disk
+    //    so the DB snapshot (potentially large) is never fully in memory.
+    const packStream = tarPack();
+    const gzip = createGzip();
+    packStream.pipe(gzip);
+    // The file sink writes the TEMPORARY ("wx" = fail if it exists, never
+    // truncate; the mode rides the creation and a mask can only clear bits).
+    const sink = opts.stdout ? process.stdout : createWriteStream(tmpArtifact!, { flags: "wx", mode: 0o600 });
+    gzip.pipe(sink);
+    gzip.on("data", (chunk: Buffer) => {
+      totalBytes += chunk.length;
+    });
+
+    // Completion signal — DIFFERENT per sink type:
+    //   - File: await the file stream's 'finish' (all bytes flushed to disk) so
+    //     the offsite hook reads a complete, closed file.
+    //   - stdout: process.stdout is a special non-closable stream that NEVER
+    //     emits 'finish', so awaiting it deadlocks. Instead await gzip's 'end'
+    //     (the last compressed byte has been emitted and handed to stdout); the
+    //     OS drains process.stdout asynchronously and Node won't exit while it
+    //     has pending buffered bytes.
+    const sinkFinished = opts.stdout
+      ? new Promise<void>((resolve, reject) => {
+          gzip.on("end", resolve);
+          gzip.on("error", reject);
+          packStream.on("error", reject);
+          // A downstream pipe closing early (--stdout | head, or rclone dying)
+          // emits 'error' (EPIPE) on process.stdout — listen so it rejects cleanly
+          // instead of becoming an uncaughtException (and so we never hang waiting
+          // for gzip 'end' that will never come once the sink has errored).
+          sink.on("error", reject);
+        })
+      : new Promise<void>((resolve, reject) => {
+          sink.on("finish", resolve);
+          sink.on("error", reject);
+          gzip.on("error", reject);
+          packStream.on("error", reject);
+        });
+    // Fix round 1: an artifact-open failure rejects this promise LONG before
+    // the await below runs (the entries are still being packed) — a rejected
+    // promise with no handler yet is an unhandled rejection. Mark it handled
+    // HERE, at creation; the await inside this try still surfaces the error.
+    sinkFinished.catch(() => {});
+
     for (const entry of entries) {
       const size = statSync(entry.file).size;
       await new Promise<void>((resolve, reject) => {
@@ -235,33 +278,150 @@ export async function createBackup(opts: CreateBackupOptions): Promise<CreateBac
     packStream.finalize();
     await sinkFinished;
 
+    // #750: the artifact is complete in its temporary — move it into place.
+    // POSIX: the rename replaces an existing target atomically. Windows: the
+    // rename can fail while another program holds the target open (every
+    // scheduled archive has a name of its own, so the case is --out to a
+    // reused path) — there the complete bytes are written to the target
+    // directly and the mode set on it. Fix round 1: a failure in that
+    // fallback leaves the target half-written (the copy truncates it first),
+    // so the target is removed before the error propagates — the old promise
+    // again. That fallback is stated, not tested here (no Windows in this
+    // suite).
+    if (!opts.stdout && outFile && tmpArtifact) {
+      try {
+        renameSync(tmpArtifact, outFile);
+      } catch {
+        try {
+          await pipeFileToFile(tmpArtifact, outFile);
+          chmodSync(outFile, 0o600);
+        } catch (err) {
+          try {
+            rmSync(outFile, { force: true });
+          } catch {
+            // Best-effort cleanup; the real error is the one we re-throw.
+          }
+          throw err;
+        }
+        rmSync(tmpArtifact, { force: true });
+      }
+    }
+
     // Retention (#327) — only after a SUCCESSFUL write (a failed one removed
     // its own partial artifact above), and only for dir-managed targets: an
     // explicit outFile is caller-owned, and --stdout writes nothing to prune.
     let pruned: number | undefined;
-    if (!opts.stdout && opts.outFile === undefined) {
+    if (!opts.stdout && opts.outFile === undefined && opts.outDir === undefined) {
+      // #750: the folder the backup CHOSE ITSELF (the caller passed neither
+      // outFile nor outDir — stricter than retention, which also runs on a
+      // configured outDir) is tightened to
+      // owner-only, together with every archive of the backup's own naming
+      // pattern that is more permissive than 0600 — an archive an earlier
+      // version wrote at 0644/0666 would otherwise stay readable until the
+      // retention prunes it. They are the backup's own artifacts; a folder the
+      // owner named and made keeps the mode the owner gave it.
+      tightenOwnBackupDir(dirname(outFile!));
       pruned = pruneBackupArtifacts(dirname(outFile!), opts.retention ?? DEFAULT_BACKUP_RETENTION);
     }
 
     return { path: outFile, bytes: totalBytes, files: fileCount, pruned };
   } catch (err) {
-    // Never leave a truncated/half-written artifact on disk masquerading as a
-    // good backup — a restore drill against it would fail at the worst time.
-    if (!opts.stdout && outFile) {
+    // #750: with the temporary-and-rename, the FINAL path is never touched on
+    // a failure (a file that was there before stays there, whole) — only the
+    // backup's own temporary is removed, so nothing half-written is left
+    // masquerading as a good backup.
+    if (tmpArtifact) {
       try {
-        rmSync(outFile, { force: true });
+        rmSync(tmpArtifact, { force: true });
       } catch {
         // Best-effort cleanup; the real error is the one we re-throw.
       }
     }
     throw err;
   } finally {
-    // Always remove the temp DB snapshot (best-effort, never masks a real error).
-    try {
-      rmSync(snapshotPath, { force: true });
-    } catch {
-      // ignore
+    // Always remove the private snapshot FOLDER with everything in it
+    // (best-effort, never masks a real error) — on success and on every
+    // failure, for --stdout too.
+    if (snapshotDir !== undefined) {
+      try {
+        rmSync(snapshotDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
     }
+  }
+}
+
+/** Stream one file's bytes into another, awaiting the destination's finish
+ *  (the Windows fallback of the archive rename — see createBackup). */
+function pipeFileToFile(from: string, to: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const source = createReadStream(from);
+    const dest = createWriteStream(to);
+    source.on("error", reject);
+    dest.on("error", reject);
+    dest.on("finish", resolve);
+    source.pipe(dest);
+  });
+}
+
+/**
+ * #750 — tighten the backup's OWN folder and the archives of its own naming
+ * pattern in it to owner-only (the folder 0700, each archive 0600), only
+ * where they are more permissive. Best effort: a failure to tighten one entry
+ * is reported on the same line and never fails the backup. ONE line when
+ * anything was tightened, naming how many files and the folder; no line when
+ * nothing needed it. Other files, other folders and the folder the owner
+ * named and made are not touched (this runs only on the backup-chosen
+ * folder).
+ */
+function tightenOwnBackupDir(dir: string): void {
+  let files = 0;
+  let folder = false;
+  let failed = 0;
+  try {
+    // statSync().mode carries the file-TYPE bits beside the permission bits —
+    // mask to 0o777 or every entry would read as "more permissive".
+    if ((statSync(dir).mode & 0o777 & ~0o700) !== 0) {
+      chmodSync(dir, 0o700);
+      folder = true;
+    }
+  } catch {
+    failed++;
+  }
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    names = [];
+  }
+  for (const n of names) {
+    if (!/^hicortex-.*\.tar\.gz$/.test(n)) continue;
+    const abs = join(dir, n);
+    try {
+      // Fix round 1: lstat, not stat — read the entry's OWN type and mode,
+      // never the target's. A symlink with a matching name (or any non-file)
+      // is SKIPPED, the appendTree precedent: tightening reaches the backup's
+      // own artifacts only, never whatever a planted link points at.
+      const st = lstatSync(abs);
+      if (!st.isFile()) continue;
+      if ((st.mode & 0o777 & ~0o600) !== 0) {
+        chmodSync(abs, 0o600);
+        files++;
+      }
+    } catch {
+      failed++;
+    }
+  }
+  if (files > 0 || folder || failed > 0) {
+    const what = [
+      files > 0 ? `${files} archive${files === 1 ? "" : "s"}` : null,
+      folder ? "the backup folder" : null,
+    ].filter(Boolean);
+    console.log(
+      `[hicortex] Backup: tightened ${what.join(" and ")} in ${dir} to owner-only` +
+        (failed > 0 ? ` (${failed} could not be tightened — see the folder's permissions)` : ""),
+    );
   }
 }
 

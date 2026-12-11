@@ -1,22 +1,26 @@
 /**
  * Feature gating — all gates removed as of 0.10.0.
  *
- * Personal and noncommercial use is fully featured under the
- * PolyForm Noncommercial License. Commercial use requires a per-seat
- * license (see COMMERCIAL.md). There is no technical feature gating;
- * the license key's only remaining role is the "licensed to <org>"
- * display in `hicortex status`.
+ * Hicortex is source available under the Hicortex License 1.0, together
+ * with the Edition and License Key Terms (both texts ship with the
+ * software and publish at hicortex.gamaze.com/license). Use is free
+ * within the limits of the free editions; a key raises the limits, and
+ * building Hicortex into a product or service provided to others
+ * requires a separate commercial license (see COMMERCIAL.md). There is
+ * no technical feature gating; the license key's remaining role is the
+ * edition, its limits and the check-in that `hicortex status` reports
+ * (the read model's lines, the agents/spaces counts when active, and the
+ * masked key id with the last check-in's outcome).
  *
- * The functions below are kept as trivial wrappers so call sites
- * compile without churn. They will be removed entirely in a future
- * cleanup pass once callers have been audited.
+ * What remains here: that display-only license validation (initFeatures,
+ * getValidatedLicense) and the lessonsLimit config read. The constant
+ * gate wrappers that used to sit beside them had no callers left and
+ * were deleted.
  */
 
 import { hicortexHome } from "./paths.js";
-import { join } from "node:path";
-import { homedir } from "node:os";
 import { validateLicense } from "./license.js";
-import { loadState, updateState } from "./state.js";
+import { updateState } from "./state.js";
 import { readPositiveConfig } from "./config-read.js";
 import type { LicenseInfo } from "./types.js";
 
@@ -31,7 +35,6 @@ const FULL_FEATURES: LicenseInfo["features"] = {
   remoteIngest: true,
 };
 
-let currentFeatures: LicenseInfo["features"] = FULL_FEATURES;
 let initialized = false;
 // Validated license info for display purposes only (no feature gating).
 let validatedLicenseInfo: LicenseInfo | null = null;
@@ -59,8 +62,6 @@ export async function initFeatures(
   if (initialized) return;
   initialized = true;
 
-  currentFeatures = FULL_FEATURES;
-
   if (!licenseKey) return;
 
   // Validate the key for display purposes only — a failure keeps the server
@@ -81,25 +82,6 @@ export function getValidatedLicense(): LicenseInfo | null {
   return validatedLicenseInfo;
 }
 
-// ---------------------------------------------------------------------------
-// Public API — kept for call-site compatibility; all return "fully unlocked"
-// ---------------------------------------------------------------------------
-
-/** Always false — no memory cap. */
-export function isPro(): boolean {
-  return true;
-}
-
-/** Always -1 (unlimited). */
-export function maxMemoriesAllowed(): number {
-  return -1;
-}
-
-/** Always false — no cap is ever reached. */
-export function memoryCapReached(_currentCount: number): boolean {
-  return false;
-}
-
 /**
  * Max lessons injected into an agent's session-start context. Configurable via
  * `config.lessonsLimit` (a positive integer); defaults to 10. Reuses
@@ -112,14 +94,4 @@ export function memoryCapReached(_currentCount: number): boolean {
 export function lessonsLimit(config?: { lessonsLimit?: unknown } | null): number {
   if (!config) return 10;
   return Math.floor(readPositiveConfig({ lessonsLimit: config.lessonsLimit }, "lessonsLimit", 10));
-}
-
-/** Always true — remote ingest is always allowed. */
-export function remoteIngestAllowed(): boolean {
-  return true;
-}
-
-/** Direct read of the underlying features record. */
-export function getCurrentFeatures(): LicenseInfo["features"] {
-  return currentFeatures;
 }

@@ -48,8 +48,79 @@
  */
 
 import { readFileSync } from "node:fs";
-import { join, basename } from "node:path";
+import { join, basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
+
+// <worktree-root-resolver>
+/** One git call: the stdout, or null when git failed in any way. */
+type GitRunner = (cwd: string, args: string[]) => string | null;
+
+const GIT_TIMEOUT_MS = 2_000;
+
+function runGit(cwd: string, args: string[]): string | null {
+  try {
+    return execFileSync("git", ["-C", cwd, ...args], {
+      encoding: "utf-8",
+      timeout: GIT_TIMEOUT_MS,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+    });
+  } catch {
+    return null; // git missing, not a repository, untrusted, timed out
+  }
+}
+
+function threeLines(out: string | null): [string, string, string] | null {
+  if (out === null) return null;
+  const lines = out.replace(/\r?\n$/, "").split(/\r?\n/);
+  if (lines.length !== 3 || lines.some((l) => l === "")) return null;
+  return [lines[0], lines[1], lines[2]];
+}
+
+/** The same relative path inside the main worktree, or null (unchanged). */
+function mainPathOf(cwd: string, run: GitRunner): string | null {
+  let found = threeLines(run(cwd, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"]));
+  if (found === null) {
+    // git older than 2.31 (no --path-format): the plain form, relative to the folder.
+    const plain = threeLines(run(cwd, ["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"]));
+    if (plain === null) return null;
+    found = [plain[0], plain[1], plain[2]];
+  }
+  const gitDir = resolve(cwd, found[0]);
+  const common = resolve(cwd, found[1]);
+  const top = resolve(cwd, found[2]);
+  if (gitDir === common) return null; // a normal checkout (or a submodule): unchanged
+  if (basename(common) !== ".git") return null; // no main worktree to translate into
+  const rel = relative(top, cwd);
+  if (rel.startsWith("..") || isAbsolute(rel)) return null; // a spelling git does not share: unchanged
+  const mainRoot = dirname(common);
+  return rel === "" ? mainRoot : join(mainRoot, rel);
+}
+
+/** A resolver with its own per-run cache over the given git runner. */
+function createMainWorkspaceResolver(run: GitRunner = runGit): (cwd: string) => string {
+  const cache = new Map<string, string>();
+  return (cwd: string): string => {
+    if (typeof cwd !== "string" || cwd === "" || !isAbsolute(cwd)) return typeof cwd === "string" ? cwd : "";
+    const hit = cache.get(cwd);
+    if (hit !== undefined) return hit;
+    let main: string | null = null;
+    try {
+      main = mainPathOf(cwd, run);
+    } catch {
+      main = null;
+    }
+    const answer = main !== null && isAbsolute(main) ? main : cwd;
+    cache.set(cwd, answer);
+    return answer;
+  };
+}
+// </worktree-root-resolver>
+/** One git call per distinct directory per run; unchanged = the directory itself. */
+const resolveMainWorkspace = createMainWorkspaceResolver();
+
 
 const FETCH_TIMEOUT_MS = 1000;
 const TOOL_TIMEOUT_MS = 10_000;
@@ -287,7 +358,9 @@ function sanitizeAgentId(raw: string): string | null {
  * tests like the other pure helpers.
  */
 export function workspaceAgentId(cwd: string): string | null {
-  return sanitizeAgentId(basename(cwd ?? ""));
+  // #843: the MAIN project folder's name — a git worktree of a project is the
+  // same agent as the project; an unresolved directory keeps its own name.
+  return sanitizeAgentId(basename(resolveMainWorkspace(cwd ?? "")));
 }
 
 /**
@@ -306,7 +379,7 @@ export function buildRecallBody(
   const body: Record<string, unknown> = { session_id: sessionId, prompt };
   const project = basename(cwd ?? "");
   if (project) body.project = project;
-  const agent = workspaceAgentId(project);
+  const agent = workspaceAgentId(cwd);
   if (agent) body.agent = agent;
   return body;
 }
@@ -354,7 +427,89 @@ const PENDING_RESETS = new Map<string, Promise<void>>();
  * cwd clears it (the tools then omit agent: fail-closed).
  */
 let LAST_AGENT: string | null = null;
+/**
+ * #833: whether a session is on the server's excluded list (or could not be
+ * judged). Set per turn in before_agent_start BEFORE any request that carries
+ * the prompt, the identity or the lessons; the nine tool proxies read it and
+ * answer a plain "not available" without sending anything. Kept per session
+ * id and read by the tool's own session when pi passes its context as the
+ * fifth `execute` argument (not verified for every pi version). An UNKNOWN
+ * verdict is CLOSED: a session id with no recorded verdict, and a tool call
+ * with no context while any excluded session has been seen in this process,
+ * answer "not available". A normal session's verdict is
+ * recorded by its own turn hook before its tools run, so the allowed path is
+ * unaffected; at the cap the oldest verdict is evicted and reads as unknown.
+ */
+const EXCLUDED_BY_SESSION = new Map<string, boolean>();
+const EXCLUDED_VERDICT_CAP = 256;
+let ANY_EXCLUDED_SEEN = false;
+function recordExcluded(sessionId: string, excluded: boolean): boolean {
+  EXCLUDED_BY_SESSION.delete(sessionId);
+  EXCLUDED_BY_SESSION.set(sessionId, excluded);
+  if (EXCLUDED_BY_SESSION.size > EXCLUDED_VERDICT_CAP) {
+    const oldest = EXCLUDED_BY_SESSION.keys().next().value;
+    if (oldest !== undefined) EXCLUDED_BY_SESSION.delete(oldest);
+  }
+  if (excluded) ANY_EXCLUDED_SEEN = true;
+  return excluded;
+}
+function toolExcluded(ctx?: unknown): boolean {
+  const sid = ctx ? getSessionId(ctx) : null;
+  if (sid !== null) return EXCLUDED_BY_SESSION.has(sid) ? EXCLUDED_BY_SESSION.get(sid)! : true;
+  return ANY_EXCLUDED_SEEN;
+}
+const EXCLUDED_TOOL_TEXT = "Memory is not available for this workspace.";
+const EXCLUSION_FRESH_MS = 60_000;
+const EXCLUSION_USABLE_MS = 600_000;
+const EXCLUSION_VERDICTS = new Map<string, { at: number; excluded: boolean }>();
 const SESSION_STATE_CAP = 32;
+
+/**
+ * #833: is this session's folder or agent excluded from memory? Asked of the
+ * SERVER (`GET /excluded/check`, its own matcher — this file carries none),
+ * once a minute per (folder, agent). Only the folder path and the agent id are
+ * sent, never a prompt. true = excluded OR cannot tell (fail closed: the turn
+ * injects and sends nothing); a 404 (a server without the list) = not
+ * excluded; on a failed check the last good verdict is used while it is
+ * younger than 10 minutes. No folder and no agent = nothing to judge.
+ */
+async function sessionExcluded(cfg: PiConfig, sessionId: string, cwd: string, agent: string | null): Promise<boolean> {
+  if (!cwd && !agent) return false;
+  const key = `${cwd}\u0000${agent ?? ""}`;
+  const now = Date.now();
+  const hit = EXCLUSION_VERDICTS.get(key);
+  if (hit && now - hit.at < EXCLUSION_FRESH_MS) return hit.excluded;
+  try {
+    const params = new URLSearchParams();
+    // #843: the translated main-worktree path of a linked worktree is the workspace; the
+    // original folder rides as the origin, and the server judges either.
+    const main = cwd ? resolveMainWorkspace(cwd) : "";
+    if (main) params.set("workspace_path", main);
+    if (cwd && main && main !== cwd) params.set("workspace_origin", cwd);
+    if (agent) params.set("agent", agent);
+    const resp = await fetchNoRedirect(`${cfg.serverUrl}/excluded/check?${params}`, {
+      headers: authHeaders(cfg),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    }, cfg.serverUrl);
+    if (resp.status === 404) {
+      EXCLUSION_VERDICTS.set(key, { at: now, excluded: false });
+      return false;
+    }
+    if (resp.ok) {
+      const data = await resp.json() as { excluded?: unknown };
+      if (typeof data?.excluded === "boolean") {
+        EXCLUSION_VERDICTS.set(key, { at: now, excluded: data.excluded });
+        return data.excluded;
+      }
+    }
+  } catch (err) {
+    // A refused redirect is the one failure the user hears about, once per session
+    // (the same line the block fetches use); every failure falls through to "cannot tell".
+    noteSessionRedirect(err, sessionId);
+  }
+  if (hit && now - hit.at < EXCLUSION_USABLE_MS) return hit.excluded;
+  return true;
+}
 
 /** Test seam: wipe the module-level session state between cases. */
 export function __resetSessionState(): void {
@@ -362,6 +517,9 @@ export function __resetSessionState(): void {
   LESSONS_BLOCKS.clear();
   PENDING_RESETS.clear();
   LAST_AGENT = null;
+  ANY_EXCLUDED_SEEN = false;
+  EXCLUDED_BY_SESSION.clear();
+  EXCLUSION_VERDICTS.clear();
 }
 
 function pruneSessionState(): void {
@@ -396,7 +554,8 @@ async function cachedBlock(
     const block = await fetcher();
     cache.set(sessionId, block);
     return block;
-  } catch {
+  } catch (err) {
+    noteSessionRedirect(err, sessionId);
     return null;
   }
 }
@@ -421,9 +580,74 @@ async function cachedAgentBlock(
     const block = await fetcher();
     cache.set(sessionId, { block, agent });
     return block;
-  } catch {
+  } catch (err) {
+    noteSessionRedirect(err, sessionId);
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// #752: a redirect is refused — every request this plugin makes goes through
+// this ONE path. Any 3xx answer is our own error naming the CONFIGURED
+// address and the status; the Location value is never read, never logged (it
+// is chosen by whoever answered, and can carry anything).
+// ---------------------------------------------------------------------------
+// #752 fix rounds 1–2 — the error names the ORIGIN ONLY of the configured
+// server address — scheme://host[:port] — the same rule in both halves of
+// this change: never the base's path (a path prefix included; a base with a
+// prefix stays supported for the requests themselves, only the echo is
+// trimmed), never a query, never any user:password@ part, never a fragment;
+// and the request's own path and query never enter either (the query of a
+// search is the user's own prompt). An address that does not parse is named
+// without being echoed — a fixed phrase, nothing of the string repeated.
+function namedAddress(url: string, base: string | undefined): { ok: true; address: string } | { ok: false } {
+  try {
+    return { ok: true, address: new URL(base ?? url).origin };
+  } catch {
+    return { ok: false };
+  }
+}
+
+class RedirectedError extends Error {
+  url: string;
+  status: number;
+  constructor(url: string, status: number, base?: string) {
+    const named = namedAddress(url, base);
+    super(
+      named.ok
+        ? `The configured server address \`${named.address}\` answered with a redirect (status ${status}). Set the server address to the final address.`
+        : `The configured server address answered with a redirect (status ${status}) and its address could not be read as a URL. Set the server address to the final address.`,
+    );
+    this.name = "RedirectedError";
+    this.url = named.ok ? named.address : "";
+    this.status = status;
+  }
+}
+
+async function fetchNoRedirect(
+  url: string,
+  init: Record<string, unknown> = {},
+  base?: string,
+): Promise<Response> {
+  const resp = await fetch(url, { ...init, redirect: "manual" });
+  if (resp.status >= 300 && resp.status < 400) throw new RedirectedError(url, resp.status, base);
+  return resp;
+}
+
+/** #752's addendum: a refused redirect is the one fail-soft failure the user
+ *  must hear about — an address that quietly redirects would otherwise
+ *  silently cost the session its lessons and identity. STDERR (stdout can be
+ *  taken into the model's context by the harness), the reason and the STATUS
+ *  only: never the Location value, never the final address. Once per session
+ *  (the same memoize discipline the block caches use). */
+const redirectReportedSessions = new Set<string>();
+function noteSessionRedirect(err: unknown, sessionId: string): void {
+  if (!(err instanceof RedirectedError)) return;
+  if (redirectReportedSessions.has(sessionId)) return;
+  redirectReportedSessions.add(sessionId);
+  process.stderr.write(
+    `[hicortex] lessons and identity were not loaded: the server address answered with a redirect (status ${err.status}).\n`,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -438,12 +662,12 @@ async function fetchRecallBlock(
 ): Promise<string | null> {
   const body = buildRecallBody(sessionId, prompt, cwd);
   if (!body) return null;
-  const resp = await fetch(`${cfg.serverUrl}/recall-index`, {
+  const resp = await fetchNoRedirect(`${cfg.serverUrl}/recall-index`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders(cfg) },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
+  }, cfg.serverUrl);
   // 404 = a pre-0.14 server with no /recall-index; any other non-2xx is the
   // same outcome for injection purposes — nothing this turn (CC-hook
   // contract; the server-side /search tool remains available).
@@ -453,10 +677,10 @@ async function fetchRecallBlock(
 }
 
 async function fetchIdentityBlock(cfg: PiConfig): Promise<string | null> {
-  const resp = await fetch(`${cfg.serverUrl}/identity`, {
+  const resp = await fetchNoRedirect(`${cfg.serverUrl}/identity`, {
     headers: authHeaders(cfg),
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
+  }, cfg.serverUrl);
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   return gateAndRenderIdentity(await resp.json() as IdentityResponse);
 }
@@ -467,12 +691,13 @@ async function fetchIdentityBlock(cfg: PiConfig): Promise<string | null> {
  * will be cached under (see cachedAgentBlock). null → bare /learnings.
  */
 async function fetchLessonsBlock(cfg: PiConfig, agent: string | null): Promise<string | null> {
-  const resp = await fetch(
+  const resp = await fetchNoRedirect(
     agent ? `${cfg.serverUrl}/learnings?agent=${encodeURIComponent(agent)}` : `${cfg.serverUrl}/learnings`,
     {
       headers: authHeaders(cfg),
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     },
+    cfg.serverUrl,
   );
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   const block = renderLessonsBlock(await resp.json() as LessonsResponse, cfg.lessonsLimit);
@@ -490,12 +715,12 @@ async function fetchLessonsBlock(cfg: PiConfig, agent: string | null): Promise<s
 function resetRecallDedup(cfg: PiConfig, sessionId: string): Promise<void> {
   const inFlight = PENDING_RESETS.get(sessionId);
   if (inFlight) return inFlight;
-  const p = fetch(`${cfg.serverUrl}/recall-index`, {
+  const p = fetchNoRedirect(`${cfg.serverUrl}/recall-index`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders(cfg) },
     body: JSON.stringify({ session_id: sessionId, reset: true }),
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  })
+  }, cfg.serverUrl)
     .then(() => undefined)
     .catch(() => {
       /* fail-soft — never surface into the session */
@@ -542,10 +767,10 @@ async function serverGet(
   path: string,
 ): Promise<{ data: any | null; status: number | null }> {
   try {
-    const resp = await fetch(`${cfg.serverUrl}${path}`, {
+    const resp = await fetchNoRedirect(`${cfg.serverUrl}${path}`, {
       headers: authHeaders(cfg),
       signal: AbortSignal.timeout(TOOL_TIMEOUT_MS),
-    });
+    }, cfg.serverUrl);
     if (!resp.ok) return { data: null, status: resp.status };
     return { data: await resp.json(), status: resp.status };
   } catch {
@@ -559,12 +784,12 @@ async function serverPost(
   body: unknown,
 ): Promise<{ ok: boolean; status: number; data: any | null }> {
   try {
-    const resp = await fetch(`${cfg.serverUrl}${path}`, {
+    const resp = await fetchNoRedirect(`${cfg.serverUrl}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders(cfg) },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(TOOL_TIMEOUT_MS),
-    });
+    }, cfg.serverUrl);
     let data: any = null;
     try { data = await resp.json(); } catch { /* non-JSON body */ }
     return { ok: resp.ok, status: resp.status, data };
@@ -619,8 +844,9 @@ function registerTools(pi: any): void {
       },
       required: ["query"],
     },
-    async execute(_toolCallId: string, args: any) {
+    async execute(_toolCallId: string, args: any, _signal?: unknown, _onUpdate?: unknown, ctx?: unknown) {
       try {
+        if (toolExcluded(ctx)) return textResult(EXCLUDED_TOOL_TEXT);
         const cfg = resolvePiConfig();
         if (!cfg) return errorResult(NOT_CONFIGURED);
         const params = new URLSearchParams({ query: String(args?.query ?? "") });
@@ -648,8 +874,9 @@ function registerTools(pi: any): void {
       },
       required: ["id"],
     },
-    async execute(_toolCallId: string, args: any) {
+    async execute(_toolCallId: string, args: any, _signal?: unknown, _onUpdate?: unknown, ctx?: unknown) {
       try {
+        if (toolExcluded(ctx)) return textResult(EXCLUDED_TOOL_TEXT);
         if (!args?.id) return errorResult("id is required");
         const cfg = resolvePiConfig();
         if (!cfg) return errorResult(NOT_CONFIGURED);
@@ -684,8 +911,9 @@ function registerTools(pi: any): void {
         limit: { type: "number", description: "Max results (default 10)" },
       },
     },
-    async execute(_toolCallId: string, args: any) {
+    async execute(_toolCallId: string, args: any, _signal?: unknown, _onUpdate?: unknown, ctx?: unknown) {
       try {
+        if (toolExcluded(ctx)) return textResult(EXCLUDED_TOOL_TEXT);
         const cfg = resolvePiConfig();
         if (!cfg) return errorResult(NOT_CONFIGURED);
         const params = new URLSearchParams();
@@ -720,8 +948,9 @@ function registerTools(pi: any): void {
       },
       required: ["content"],
     },
-    async execute(_toolCallId: string, args: any) {
+    async execute(_toolCallId: string, args: any, _signal?: unknown, _onUpdate?: unknown, ctx?: unknown) {
       try {
+        if (toolExcluded(ctx)) return textResult(EXCLUDED_TOOL_TEXT);
         const cfg = resolvePiConfig();
         if (!cfg) return errorResult(NOT_CONFIGURED);
         const rawType = typeof args?.memory_type === "string" ? args.memory_type : "";
@@ -753,8 +982,9 @@ function registerTools(pi: any): void {
         project: { type: "string", description: "Filter by project name (optional)" },
       },
     },
-    async execute(_toolCallId: string, _args: any) {
+    async execute(_toolCallId: string, _args: any, _signal?: unknown, _onUpdate?: unknown, ctx?: unknown) {
       try {
+        if (toolExcluded(ctx)) return textResult(EXCLUDED_TOOL_TEXT);
         const cfg = resolvePiConfig();
         if (!cfg) return errorResult(NOT_CONFIGURED);
         const lessonsUrl = LAST_AGENT
@@ -784,8 +1014,9 @@ function registerTools(pi: any): void {
       type: "object",
       properties: {},
     },
-    async execute(_toolCallId: string, _args: any) {
+    async execute(_toolCallId: string, _args: any, _signal?: unknown, _onUpdate?: unknown, ctx?: unknown) {
       try {
+        if (toolExcluded(ctx)) return textResult(EXCLUDED_TOOL_TEXT);
         const cfg = resolvePiConfig();
         if (!cfg) return errorResult(NOT_CONFIGURED);
         const { data, status } = await serverGet(cfg, "/index");
@@ -818,8 +1049,9 @@ function registerTools(pi: any): void {
       },
       required: ["operation"],
     },
-    async execute(_toolCallId: string, args: any) {
+    async execute(_toolCallId: string, args: any, _signal?: unknown, _onUpdate?: unknown, ctx?: unknown) {
       try {
+        if (toolExcluded(ctx)) return textResult(EXCLUDED_TOOL_TEXT);
         const cfg = resolvePiConfig();
         if (!cfg) return errorResult(NOT_CONFIGURED);
         const params = new URLSearchParams({ op: String(args?.operation ?? "") });
@@ -857,8 +1089,9 @@ function registerTools(pi: any): void {
       },
       required: ["id"],
     },
-    async execute(_toolCallId: string, args: any) {
+    async execute(_toolCallId: string, args: any, _signal?: unknown, _onUpdate?: unknown, ctx?: unknown) {
       try {
+        if (toolExcluded(ctx)) return textResult(EXCLUDED_TOOL_TEXT);
         const cfg = resolvePiConfig();
         if (!cfg) return errorResult(NOT_CONFIGURED);
         const rawType = typeof args?.memory_type === "string" ? args.memory_type : "";
@@ -894,8 +1127,9 @@ function registerTools(pi: any): void {
       },
       required: ["id"],
     },
-    async execute(_toolCallId: string, args: any) {
+    async execute(_toolCallId: string, args: any, _signal?: unknown, _onUpdate?: unknown, ctx?: unknown) {
       try {
+        if (toolExcluded(ctx)) return textResult(EXCLUDED_TOOL_TEXT);
         const cfg = resolvePiConfig();
         if (!cfg) return errorResult(NOT_CONFIGURED);
         const result = await serverPost(cfg, "/delete", { id: args?.id });
@@ -974,8 +1208,12 @@ export default function hicortexExtension(pi: any): void {
         // #600: the workspace basename IS the agent id — resolved from the
         // turn's cwd. Published to LAST_AGENT for the tool proxies (they get
         // no cwd of their own); a turn with no cwd clears it (fail-closed).
-        const agent = workspaceAgentId(basename(cwd));
+        const agent = workspaceAgentId(cwd);
         LAST_AGENT = agent;
+        // #833: an excluded session (or one that cannot be judged) injects and
+        // sends nothing — this check comes BEFORE the prompt, identity or lessons
+        // are requested.
+        if (recordExcluded(sessionId, await sessionExcluded(cfg, sessionId, cwd, agent))) return undefined;
         let message: { customType: string; content: string; display: boolean } | undefined;
         if (prompt) {
           const block = await fetchRecallBlock(cfg, sessionId, prompt, cwd).catch(() => null);

@@ -59,24 +59,56 @@
 import { resolveSpaces, SPACE_NAME_MAX, activeSpaces, isArchivedSpace, type SpaceDef } from "./spaces.js";
 import { isValidAgentId, normalizeAgentId, sanitizeAgentId, stripHarnessQualifier } from "./identity-store.js";
 import { compilePathPattern } from "./classification.js";
+import { resolveEditionLimits, type EditionLimits } from "./editions.js";
 
 // ---------------------------------------------------------------------------
-// Edition limit — the ONE seam the licensing release will fill
+// Edition limit — the spaces-projection of the ONE resolver (editions.ts)
 // ---------------------------------------------------------------------------
 
 /**
  * The edition's space limit (#662 item 5): `{ used, cap }` as both read
  * payloads carry it (`GET /spaces` → `limits.spaces`, `fleet.spaces.limits`)
- * and as POST enforces it (403 at `cap !== null && used >= cap`). PURE — a
- * function of `used` alone, so every surface derives the same answer.
+ * and as POST enforces it (403 at `cap !== null && used >= cap`).
  *
- * `cap` is `null` TODAY: no licensing source exists yet, and the owner rule
- * is "never a number in the page" — so there is no number here either, and
- * no config key. The licensing release (#110) is the ONE place that will
- * fill it; until then nothing is locked, on any surface.
+ * The spaces-projection of `resolveEditionLimits` (editions.ts) — filled by
+ * #688 step 1; the cap is the edition's real number since the 0.30 flip
+ * (`LIMITS_ENFORCED`), null when the caller passes `enforced: false`. A thin delegating
+ * wrapper with this exact signature and output, so the admin routes'
+ * `{used, cap}`-shaped injection (`deps.limits`, its create/unarchive
+ * consumers and the default into `createSpacesAdminRoutes`) keeps working
+ * unchanged: the space planners consume only this shape. The wrapper carries
+ * no numbers of its own — one source of truth, not two.
+ */
+/**
+ * #688 step 4 (PR O): the named spaces-projection of the ONE resolver —
+ * `{ used, cap }` through `resolveEditionLimits` with the lease and the
+ * switch the CALLER resolved. The admin routes' limits source is built on
+ * this (the daemon hands it the configuration home's lease and the
+ * predicate's answer), so every surface reports exactly the caps in force;
+ * a test hands in its own claims.
+ */
+export function spacesLimitProjection(input: {
+  used: number;
+  lease?: import("./editions.js").LeaseLimitClaims | null;
+  enforced?: boolean;
+}): { used: number; cap: number | null } {
+  return resolveEditionLimits({
+    activeAgentCount: 0,
+    activeSpaceCount: input.used,
+    lease: input.lease ?? null,
+    enforced: input.enforced,
+  }).spaces;
+}
+
+/**
+ * The edition's space limit, exactly as ever: `spacesLimitProjection` with
+ * no lease and the switch's own value — which, since the 0.30 flip
+ * (`LIMITS_ENFORCED` true), is the keyless Community cap (0 configured
+ * spaces). Kept because its callers
+ * (the admin routes' default, the tests) pass only `used`.
  */
 export function resolveSpacesLimit(used: number): { used: number; cap: number | null } {
-  return { used, cap: null };
+  return spacesLimitProjection({ used });
 }
 
 // ---------------------------------------------------------------------------
@@ -104,9 +136,11 @@ export interface SpacesGetDeps {
    *  boot spaceClients map / the confidential fields, so llmConfigured means
    *  "this space's work runs", not "spaces.<id>.llm* is set"). */
   llmConfigured: ReadonlySet<string>;
-  /** The edition limit (resolveSpacesLimit over the SAME resolved list — the
-   *  adapter passes it in so the payload's `used` is the list's length). */
-  limits: { used: number; cap: number | null };
+  /** The edition limits (resolveEditionLimits over the SAME resolved list —
+   *  the adapter passes it in so the payload's `used` numbers are the list's
+   *  length and the active-agent count; #688 step 1: `agents` joins
+   *  `spaces` on the payload beside it). */
+  limits: EditionLimits;
 }
 
 /**
@@ -115,12 +149,13 @@ export interface SpacesGetDeps {
  * memory count and its lessons subset (#662: the delete confirm must state
  * both), queued count, whether its work has a model, and — #668 — whether it
  * is ARCHIVED (a boolean on every space, active ones included); the edition
- * limit (`limits.spaces`, passed in as the ACTIVE count by the adapter); plus
- * the UNASSIGNED observed agents (first-prompt discovery, AC-11) — ids that
- * appear in NO ACTIVE space's members (#668: an archived space's members have
- * moved to the shared pool, so they are unassigned like anyone else), newest
- * activity first. The shared pool is deliberately not listed (fixed concept,
- * never a space).
+ * limits (`limits.spaces` passed in as the ACTIVE count by the adapter;
+ * #688 step 1: `limits.agents` beside it, the active-agent count — both caps
+ * null while the limits are not in force); plus the UNASSIGNED observed agents
+ * (first-prompt discovery, AC-11) — ids that appear in NO ACTIVE space's
+ * members (#668: an archived space's members have moved to the shared pool,
+ * so they are unassigned like anyone else), newest activity first. The
+ * shared pool is deliberately not listed (fixed concept, never a space).
  */
 export function handleSpacesGet(deps: SpacesGetDeps): {
   status: 200;
@@ -138,7 +173,7 @@ export function handleSpacesGet(deps: SpacesGetDeps): {
       archived: boolean;
     }>;
     unassigned: string[];
-    limits: { spaces: { used: number; cap: number | null } };
+    limits: { spaces: EditionLimits["spaces"]; agents: EditionLimits["agents"] };
   };
 } {
   const assignedTo = new Map<string, void>();
@@ -162,7 +197,7 @@ export function handleSpacesGet(deps: SpacesGetDeps): {
   const unassigned = deps.observed
     .filter((o) => !assignedTo.has(o.agent))
     .map((o) => o.agent);
-  return { status: 200, body: { spaces, unassigned, limits: { spaces: deps.limits } } };
+  return { status: 200, body: { spaces, unassigned, limits: { spaces: deps.limits.spaces, agents: deps.limits.agents } } };
 }
 
 // ---------------------------------------------------------------------------
@@ -675,7 +710,7 @@ export function planSpaceCreate(
       body: {
         error:
           `Edition limit: ${limits.used} of ${limits.cap} spaces in use — this edition's space cap is reached; ` +
-          `delete a space or change edition to create another`,
+          `delete a space, or enter a license key with more spaces, to create another`,
       },
     };
   }
@@ -1201,7 +1236,7 @@ export function planSpaceUnarchive(
       body: {
         error:
           `Edition limit: ${limits.used} of ${limits.cap} spaces in use — to unarchive '${id}' this edition needs a free slot; ` +
-          `archive another space or change edition first`,
+          `archive another space, or enter a license key with more spaces, first`,
       },
     };
   }

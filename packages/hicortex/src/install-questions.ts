@@ -23,6 +23,7 @@
  */
 
 import { DEFAULT_BIND_HOST, DEFAULT_SERVER_PORT } from "./server-defaults.js";
+import { KEY_ID_PATTERN } from "./lease-format.js";
 
 /** The bind the install discloses — ONE source with the server and the CLI help. */
 const BIND = `${DEFAULT_BIND_HOST}:${DEFAULT_SERVER_PORT}`;
@@ -43,7 +44,7 @@ export type InstallMode = "server" | "client";
  * install`, the user's own command with its own approval) — it is listed so
  * the person can choose it knowingly and `doctor` knows to expect it.
  */
-export const HARNESS_INFO: Record<HarnessId, { label: string; connect: string }> = {
+const HARNESS_INFO: Record<HarnessId, { label: string; connect: string }> = {
   "claude-code": {
     label: "Claude Code",
     connect: "MCP server entry in ~/.claude.json + SessionStart/UserPromptSubmit hooks in ~/.claude/settings.json",
@@ -122,7 +123,7 @@ export interface InstallFacts {
 // The questions
 // ---------------------------------------------------------------------------
 
-export const QUESTION_IDS = ["mode", "client.serverUrl", "client.token", "model", "harnesses", "claudeDesktop"] as const;
+export const QUESTION_IDS = ["mode", "licenseKey", "client.serverUrl", "client.token", "model", "harnesses", "claudeDesktop"] as const;
 export type QuestionId = (typeof QUESTION_IDS)[number];
 
 export interface QuestionOption {
@@ -148,7 +149,8 @@ export interface Question {
  * The questions that apply to this machine, in asking order, with their
  * options built from the facts. `claudeDesktop` is asked only when Claude
  * Desktop is detected; the client questions are listed always (the mode is
- * one of the questions) with their "asked when" saying they are client-only.
+ * one of the questions) with their "asked when" saying they are client-only;
+ * `licenseKey` sits right after the mode it depends on.
  */
 export function questionsFor(facts: InstallFacts): Question[] {
   const modelConfigured = facts.configuredModel !== null;
@@ -170,6 +172,16 @@ export function questionsFor(facts: InstallFacts): Question[] {
         { id: "server", label: "New server here", detail: "Installs the background server daemon and the nightly job on this machine." },
         { id: "client", label: "Join an existing server", detail: "Needs the server's address (next question). No daemon — a capture-only nightly job is installed here." },
       ],
+    },
+    {
+      id: "licenseKey",
+      question: "Paste a Hicortex license key to enter on this installation, or skip?",
+      explanation:
+        "A key looks like hck- followed by 32 lowercase hexadecimal characters. Entering one makes a check-in with it at the licensing service — for a fresh free key that check-in is its first use, and the license it answers with is switched on here. " +
+        "Skip (an empty answer) to stay without a key; an offline installation installs a signed license file later instead (hicortex license import).",
+      askedWhen: "server mode only — a client's server holds the license key",
+      required: false,
+      options: [],
     },
     {
       id: "client.serverUrl",
@@ -444,6 +456,9 @@ export interface ResolvedInstall {
   tokenFile?: string;
   /** client: read the token from stdin (`--token-stdin`). */
   tokenStdin?: boolean;
+  /** server: a pasted license key, entered through the key path during the
+   *  install — never a failure of it (a refused key is reported, not fatal). */
+  licenseKey?: string;
   model: ModelDecision;
   harnesses: HarnessId[];
   claudeDesktop: boolean;
@@ -521,7 +536,8 @@ function resolveModelAnswer(answer: unknown, detection: ModelDetection): { ok: t
  * overrides a configured one; `openai-compatible` needs baseUrl + apiKey;
  * `ollama` needs one of the DETECTED models (never picked for you); unknown
  * ids are open; harnesses must name at least one known id; claudeDesktop is
- * optional and defaults to false.
+ * optional and defaults to false; licenseKey is optional (an empty answer is
+ * a skip), server-mode only, and a pasted value must be a well-formed key id.
  */
 export function validateAnswers(answers: unknown, facts: InstallFacts): Validation {
   const problems: Problem[] = [];
@@ -600,6 +616,27 @@ export function validateAnswers(answers: unknown, facts: InstallFacts): Validati
     }
   }
 
+  // --- licenseKey (optional; a paste — server mode only, a client's server
+  //     holds the key). An empty answer is a real skip; a pasted value is
+  //     shape-checked here so the plan's OPEN line names it before the
+  //     install runs. The key VALUE never rides a message.
+  let licenseKey: string | undefined;
+  if (a.licenseKey !== undefined && a.licenseKey !== null && a.licenseKey !== "") {
+    if (mode === "client") {
+      problems.push({
+        id: "licenseKey",
+        message: 'contradictory: mode is client — the server holds the license key. Remove licenseKey, or change mode to "server".',
+      });
+    } else if (typeof a.licenseKey !== "string" || !KEY_ID_PATTERN.test(a.licenseKey.trim())) {
+      problems.push({
+        id: "licenseKey",
+        message: 'not a license key — a key is "hck-" followed by 32 lowercase hexadecimal characters (skip the answer to stay keyless).',
+      });
+    } else {
+      licenseKey = a.licenseKey.trim();
+    }
+  }
+
   // --- model (a client configures none; anything else is the server's question)
   let model: ModelDecision = { kind: "keep" };
   if (mode === "client") {
@@ -658,7 +695,7 @@ export function validateAnswers(answers: unknown, facts: InstallFacts): Validati
   }
 
   if (problems.length > 0) return { ok: false, problems };
-  return { ok: true, resolved: { mode: mode as InstallMode, serverUrl, token, tokenFile, tokenStdin, model, harnesses, claudeDesktop } };
+  return { ok: true, resolved: { mode: mode as InstallMode, serverUrl, token, tokenFile, tokenStdin, licenseKey, model, harnesses, claudeDesktop } };
 }
 
 /**
@@ -771,8 +808,9 @@ export function parseHarnessList(raw: string): { ok: true; harnesses: HarnessId[
 // ---------------------------------------------------------------------------
 
 /** The answers-file schema, as the text the plan prints (one JSON-ish block). */
-export const ANSWERS_SCHEMA = `{
+const ANSWERS_SCHEMA = `{
   "mode": "server",
+  "licenseKey": "hck-… (optional — server mode; skip or empty to stay keyless)",
   "client": { "serverUrl": "https://memory.example.com", "token": "…" | "tokenFile": "/path/to/token-file" },
   "model": { "choice": "ollama", "model": "<one of the detected models>" }
          | { "choice": "claude-cli" }
@@ -918,6 +956,7 @@ export function planData(facts: InstallFacts): Record<string, unknown> {
     questions: questionsFor(facts),
     answersSchema: {
       mode: ["server", "client"],
+      licenseKey: "hck-… (optional — server mode only)",
       "client.serverUrl": "https://…",
       "client.token": "… | client.tokenFile: /path | --token-file <path> | --token-stdin",
       model: modelChoiceIds(model),

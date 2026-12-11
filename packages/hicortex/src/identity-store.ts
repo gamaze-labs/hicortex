@@ -517,8 +517,6 @@ export function totalBytes(sections: Record<string, string>): number {
 
 /** Warn threshold: this layer bypasses token budgeting and injects every session. */
 export const IDENTITY_SIZE_WARN_BYTES = 16_384;
-/** Backcompat alias for the pre-rename name (#264). */
-export const CONTEXT_SIZE_WARN_BYTES = IDENTITY_SIZE_WARN_BYTES;
 
 // ---------------------------------------------------------------------------
 // Config — identityClients normalization

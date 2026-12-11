@@ -6,7 +6,7 @@
 
 [![npm](https://img.shields.io/npm/v/@gamaze/hicortex.svg)](https://www.npmjs.com/package/@gamaze/hicortex)
 [![Downloads](https://img.shields.io/npm/dt/@gamaze/hicortex.svg)](https://www.npmjs.com/package/@gamaze/hicortex)
-[![License: PolyForm NC](https://img.shields.io/badge/License-PolyForm_NC_1.0-blue.svg)](LICENSE)
+[![License: Hicortex License 1.0](https://img.shields.io/badge/License-Hicortex_License_1.0-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](https://nodejs.org)
 
 **Shared memory for AI agents — it corrects itself overnight, and what one agent learns, the whole fleet knows.** One memory across every agent, every project, every machine — they stop assuming and start knowing.
@@ -77,7 +77,7 @@ git clone https://github.com/gamaze-labs/hicortex.git
 cd hicortex
 ```
 
-Before you open a pull request, build the package and make sure it compiles: `cd packages/hicortex && npm install && npm run build`. The project's test suite runs in the maintainers' CI and is not part of this repository.
+Before you open a pull request, build the package and make sure it compiles: `cd packages/hicortex && npm install && npm run build`. The project's test suite is not part of the public repository; the maintainers run it before every release.
 
 Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -92,4 +92,8 @@ Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-Personal and noncommercial use is free under the [PolyForm Noncommercial License 1.0.0](LICENSE). Commercial use requires a per-seat license — see [hicortex.gamaze.com](https://hicortex.gamaze.com).
+Hicortex is **source available** under the [Hicortex License 1.0](LICENSE), together with the Edition and License Key Terms — both texts are published at [hicortex.gamaze.com/license](https://hicortex.gamaze.com/license) and ship with the software ([EDITION-TERMS.md](EDITION-TERMS.md)).
+
+Use is free within the limits of the free editions: without a key, the default space; with a free key (register with your email), two spaces and 30 days of the Business edition to start. A paid Business key raises the limits — unlimited spaces. Agents are counted, not limited. Building Hicortex into a product or service provided to others requires a separate commercial license — see [COMMERCIAL.md](COMMERCIAL.md).
+
+The limits, the free key, the 30-day window for existing installations, and how to decline are described in [Editions and limits](packages/hicortex/README.md#editions-and-limits). Versions released before 0.30.0 keep the license they were released under.

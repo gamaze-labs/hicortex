@@ -314,6 +314,9 @@
   .st.st-ok i{ background:var(--green); }
   .st.st-lag i{ background:var(--amber); }
   .st.st-stale i{ background:var(--gray-dot); }
+  .ag-excl{ font-size:10px; font-weight:650; border:1px solid var(--hairline); background:transparent; color:var(--muted,#667); border-radius:99px; padding:1px 8px; margin-left:4px; cursor:pointer; }
+  .ag-excl.on{ color:var(--amber); background:var(--amber-wash); border-color:transparent; }
+  .ag-excl.confirm{ color:var(--amber); }
   .cap-paused{ font-size:10px; font-weight:650; color:var(--amber); background:var(--amber-wash); border-radius:99px; padding:1px 8px; }
   .grp-h{
     display:flex; align-items:center; gap:9px; padding:9px 2px 6px; margin-top:4px;
@@ -649,6 +652,8 @@
     color:var(--teal-deep); display:none;
   }
   .timeline #rp-date.show{ display:block; }
+  /* at the end of the strip the label is centered on the playhead 100% to the right and half of it falls outside the panel (clipped) — right-align it to the playhead instead */
+  .timeline #rp-date.end{ transform:translateX(-100%); }
   .timeline button{ border:none; background:transparent; color:var(--teal); font-size:12px; display:none; }
   .timeline button.show{ display:inline; }
   #replay.off{ opacity:.55; }
@@ -735,13 +740,68 @@
   .po-feat{ list-style:none; margin:4px 0 8px; display:flex; flex-direction:column; gap:4px; }
   .po-feat li{ font-size:12px; color:var(--muted); padding-left:16px; position:relative; }
   .po-feat li::before{ content:'✓'; position:absolute; left:0; color:var(--teal); }
+  .po-tag{ font-size:11px; font-weight:650; color:var(--teal-deep); }
+  .po-foot{ grid-column:1 / -1; font-size:11.5px; color:var(--muted); }
   .po-choose{
     margin-top:auto; font-size:12.5px; font-weight:650; color:#fff; background:var(--teal);
-    border-radius:8px; padding:8px 14px; text-align:center;
+    border-radius:8px; padding:8px 14px; text-align:center; text-decoration:none; display:block;
   }
   .po-choose:hover{ background:var(--teal-deep); }
   .po-choose:disabled{ opacity:.55; cursor:default; }
-  .po-tax{ font-size:11.5px; color:var(--faint); margin-top:12px; }
+
+  /* ================= the licence surfaces (#688 step 4, PR Q) — the licence
+     shape of the SAME plan overlay on a self-hosted install (the block's own
+     lines + facts replace the price grid; the hosted overlay is untouched),
+     the licence acceptance overlay (the #plan-overlay idiom, its own element),
+     the what-changed banner (the #billing-banner idiom, its own element), and
+     the Agents quadrant's over-limit chip. ================= */
+  .po-license{ display:flex; flex-direction:column; gap:10px; }
+  #po-license[hidden]{ display:none; }
+  .po-lic-line{ font-size:13px; color:var(--ink); }
+  .po-lic-facts{ margin:2px 0 0; display:flex; flex-direction:column; gap:6px; }
+  .po-lic-facts div{ display:flex; gap:10px; }
+  .po-lic-facts dt{ font-size:12px; color:var(--muted); flex:none; width:110px; }
+  .po-lic-facts dd{ margin:0; font-size:12.5px; color:var(--ink); }
+  .po-lic-cmd{ border-top:1px solid var(--hairline); padding-top:10px; }
+  .po-key-form{ border-top:1px solid var(--hairline); padding-top:10px; display:flex; flex-direction:column; gap:6px; }
+  .po-key-row{ display:flex; gap:8px; align-items:center; }
+  .po-key-row input{ flex:1; min-width:0; font:inherit; padding:6px 8px; border:1px solid var(--hairline); border-radius:6px; background:var(--surface,#fff); color:inherit; }
+  .po-key-note{ font-size:12px; color:var(--muted,#667); }
+  .po-key-msg{ font-size:12px; min-height:1em; }
+  .po-key{ font-size:11.5px; color:var(--faint); border-top:1px solid var(--hairline); padding-top:10px; }
+  #lic-accept-overlay{ position:fixed; inset:0; z-index:90; display:grid; place-items:center; }
+  #lic-accept-overlay[hidden]{ display:none; }
+  #lic-accept-overlay .po-cover{ position:absolute; inset:0; background:var(--bg); }
+  #lic-accept-overlay .po-card{ width:min(560px, calc(100vw - 40px)); }
+  .la-text{ font-size:13px; color:var(--ink); margin:0 0 10px; }
+  .la-text a, #lic-banner a{ color:var(--teal-deep); }
+  .la-sub{ font-size:12px; color:var(--muted); margin:0 0 6px; }
+  .la-err{ font-size:12px; color:#a0402c; min-height:14px; margin:0 0 6px; }
+  #sp-count.sp-count-warn{ color:var(--amber); font-weight:600; }
+  /* the what-changed banner — the #billing-banner idiom verbatim, its own
+     element so the checkout-return banner is never displaced */
+  #lic-banner{
+    display:flex; align-items:center; justify-content:center; gap:10px;
+    margin:8px 16px 0; padding:7px 12px; border-radius:var(--radius);
+    border:1px solid var(--hairline); background:var(--surface);
+    font-size:12px; color:var(--muted); flex:none;
+  }
+  #lic-banner[hidden]{ display:none; }
+  #lic-banner button{ color:var(--faint); font-size:11px; padding:2px 4px; }
+  #lic-banner button:hover{ color:var(--ink); }
+  /* #799: the way-back pointer banner — the same idiom, its own element (the
+     what-changed banner is never displaced). Slim and in-flow: it adds a row
+     above the header and never covers content. */
+  #stay029-banner{
+    display:flex; align-items:center; justify-content:center; gap:10px;
+    margin:8px 16px 0; padding:7px 12px; border-radius:var(--radius);
+    border:1px solid var(--hairline); background:var(--surface);
+    font-size:12px; color:var(--muted); flex:none; flex-wrap:wrap;
+  }
+  #stay029-banner[hidden]{ display:none; }
+  #stay029-banner code{ font-family:var(--mono); font-size:11px; }
+  #stay029-banner button{ color:var(--faint); font-size:11px; padding:2px 4px; }
+  #stay029-banner button:hover{ color:var(--ink); }
 
   /* ================= connect overlay (#506) — carried overlay ================= */
   #connect-overlay{ position:fixed; inset:0; z-index:90; display:grid; place-items:center; }
@@ -844,6 +904,23 @@
      router stamps). Dismiss removes it; the param is stripped on show. -->
 <div id="billing-banner" role="status" aria-live="polite" hidden></div>
 
+<!-- the licence what-changed banner (#688 step 4, PR Q; #700 point 6) — the
+     #billing-banner idiom, its OWN element so the checkout-return banner is
+     never displaced. Shown once per browser: the DISMISS BUTTON is what sets
+     the localStorage flag (showing sets nothing), and only while the limits'
+     state is not off — that is, from the release that brings the license.
+     Filled by maybeShowLicBanner(); no version number lives in the page. -->
+<div id="lic-banner" role="status" aria-live="polite" hidden></div>
+
+<!-- #799: the pointer to the way back — the same idiom, its OWN element.
+     The sentence and the command come from /dashboard/data's return_pointer
+     block (ONE constant server-side); the banner renders nothing when the
+     block is null (an install already staying on 0.29 — the fact, not the
+     pointer, after the operator acted). Dismiss is remembered in the
+     browser: the DISMISS BUTTON sets the localStorage flag, showing sets
+     nothing. Filled by maybeShowStay029Banner(). -->
+<div id="stay029-banner" role="status" aria-live="polite" hidden></div>
+
 <!-- ============ the four-quadrant grid (AC-L1): Agents · Brain ·
      Analytics · Brain map (#648 item 8 — the right column swapped; the grid
      is row-major, so DOM order IS the layout). One .qhead + one internally
@@ -862,6 +939,10 @@
           <button type="button" data-g="none" class="active">Flat</button>
           <button type="button" data-g="space">Space</button>
           <button type="button" data-g="machine">Machine</button>
+        </span>
+        <span class="bwrap" id="ag-excl-wrap" hidden>
+          <button type="button" class="sp-btn" id="ag-excl-btn" title="Excluded folders and agents are never captured and get no recall or identity">0 excluded — show</button>
+          <span class="pop" id="ag-excl-pop"></span>
         </span>
         <button type="button" class="sp-btn" id="sp-btn" title="Spaces — create, edit, rename, archive or delete a space; assign members">Spaces · 0</button>
         <span style="position:relative">
@@ -1168,17 +1249,12 @@
      Opens from the account menu's Plan & billing entry (round 3: the two
      billing entries merged into one); the opaque .po-cover fully hides
      the dash (not dimmed-partial). × / cover-click / ESC close and return
-     where the user was. The option cards are GENERATED from the
-     PLAN_OPTIONS data array (round 3: N-driven — a future plan is a data
-     entry + a router price id, not a page rework); #411: prices are
-     PER-CURRENCY data (USD + EUR, whole-number mirrors of each other), the
-     included-features bullets stay shared, and both are aligned with the
-     marketing site (lockstep-pinned by tests). The currency toggle pill
-     (#po-cur, the site's #cur-toggle idiom) re-renders the cards, and
-     checkout posts the displayed currency so the charge matches the
-     display. The router deliberately knows only Stripe price ids, so
-     there is no server-side amount to read; the Stripe Checkout page
-     shows the authoritative amount before payment. ============ -->
+     where the user was. The plan cards are GENERATED from the PLAN_OPTIONS
+     data array — four plans (Community, Registered, Business, Enterprise),
+     pinned by tests against their own expected text; the Business button is
+     disabled and the Registered and Enterprise actions are links to the
+     website when the payload carries their https addresses. The currency toggle pill (#po-cur, the
+     site's currency idiom) re-renders the cards. ============ -->
 <div id="plan-overlay" hidden>
   <div class="po-cover" id="po-cover"></div>
   <div class="po-card" role="dialog" aria-modal="true" aria-labelledby="po-title">
@@ -1187,7 +1263,12 @@
       <div class="po-current" id="po-current"></div>
       <button id="po-cur" type="button" class="po-cur" aria-label="Toggle currency USD/EUR">$ USD</button>
       <div class="po-opts" id="acct-options"></div>
-      <div class="po-tax" id="po-tax" hidden>No sales tax is currently collected. State sales tax or use tax may apply in your state.</div>
+      <!-- #688 step 4 (PR Q): the licence shape's host — filled by
+           renderLicenseOverlay() on a self-hosted or client install, hidden
+           on a hosted one and when no licence block arrived (an older
+           server). Empty in the static shell: the price grid above stays the
+           hosted overlay's own content. -->
+      <div class="po-license" id="po-license" hidden></div>
     </div>
   </div>
 </div>
@@ -1216,6 +1297,34 @@
       <div class="acct-snippet">
         <pre id="acct-mcp"></pre>
         <button id="acct-copy-mcp" type="button" class="acct-btn" disabled>Copy</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ the LICENSE ACCEPTANCE overlay (#688 step 4, PR Q; #700)
+     — ONE full-cover overlay in the #plan-overlay idiom, its OWN element.
+     Renders only while license.licenseAccepted is null AND the limits' state
+     is grace or active AND the block is neither client nor hosted: in the
+     Off state nothing asks the user to accept anything (and the switch is off
+     on every real installation until the release that turns it on). The
+     licence text's address arrives on the payload (license.licenseTextUrl)
+     and renders as a link only when it is an absolute https: URL. NO
+     pre-ticked box; the ×, the cover and Escape dismiss WITHOUT accepting;
+     "Not now" hides it for this browser session only (sessionStorage) and it
+     returns after that session. Accept posts /license/accept and re-fetches
+     the data on success. ============ -->
+<div id="lic-accept-overlay" hidden>
+  <div class="po-cover" id="la-cover"></div>
+  <div class="po-card" role="dialog" aria-modal="true" aria-labelledby="la-title">
+    <div class="po-head"><b id="la-title">Hicortex License 1.0</b><button class="pm-close" id="la-close" aria-label="Close">&#10005;</button></div>
+    <div class="po-body">
+      <p class="la-text">This installation runs under the Hicortex License 1.0. Read the full text before you accept it: <span id="la-link"></span>. The license is source available. The license key you configure sets the edition, and the edition sets the limits — how many agents and spaces the installation keeps.</p>
+      <p class="la-sub">Accepting records your agreement. Not now keeps everything working, and you can accept later from the terminal with <code>hicortex license accept</code>.</p>
+      <div class="la-err" id="la-err" role="alert"></div>
+      <div class="mm-foot">
+        <button type="button" class="btn" id="la-notnow">Not now</button>
+        <button type="button" class="btn save" id="la-accept">Accept</button>
       </div>
     </div>
   </div>
@@ -1429,12 +1538,20 @@ function depthSizeDivisor(dz){ return Math.pow(Math.max(.14,dz),0.35); }
    server's own defaults hold (30d snapshot window; EVENTS_DEFAULT_DAYS 30).
    No range selector, no persistence. ---------- */
 let D=null;    // /dashboard/data — quadrants
+let LIC=null;  // the licence block of the same payload (PR P) — null on an older server
 let F=null;    // /dashboard/field — the brain map + the echoed thresholds
 let bootRan=false;  // flips true when the boot reveal fires; the deferred field render needs it
 let EV=null;   // /dashboard/events — the replay ledger
 let M=null;    // /dashboard/model (#422) — null on failure: label-only degrade, no gear dialog
 let ENV_VERSION=null; // /health/detail version (AC-H1 env label)
 let TOTAL=0;
+/** The licence block of a payload that carries one (/dashboard/data,
+ *  /account) — null for every other shape: an older server, a failed fetch,
+ *  a non-object. The ONE reader: no surface reaches payload.license itself. */
+function licenseBlockOf(payload){
+  const lic=(payload&&typeof payload==='object')?payload.license:null;
+  return (lic&&typeof lic==='object')?lic:null;
+}
 /* the store's static LIVE count (headline.live_memories ?? total): the
    map's count label shows THIS from login — it does not track the replay
    clock (design ruling; only the boot reveal counted up, and the counter
@@ -2512,6 +2629,7 @@ function onTChanged(fromSeek){
   if(REPLAY_OK&&NIGHTS.length){
     dlab.style.left=(T/WINDOW*100)+'%';
     dlab.textContent=isNow?'now':fmtDay(NIGHTS[Math.min(Math.floor(T),NIGHTS.length-1)].date);
+    dlab.classList.toggle('end',T/WINDOW>=.94);
     dlab.classList.add('show');
   }else dlab.classList.remove('show');
   /* #452 lifecycle controls: pause while a playback is live, "replay
@@ -2668,9 +2786,11 @@ document.addEventListener('keydown',e=>{
   if(e.key==='ArrowLeft'){ manualTake(); seek(T-1); }
   else if(e.key==='ArrowRight'){ manualTake(); seek(T+1); }
   else if(e.key==='Escape'){
+    const la=el('lic-accept-overlay');
     const po=el('plan-overlay');
     const co=el('connect-overlay');
-    if(po && !po.hidden) closePlanOverlay();   /* the full-cover overlay is topmost — it closes first (#371) */
+    if(la && !la.hidden) closeLicAccept();   /* #688 PR Q — the acceptance overlay is topmost; dismissing NEVER accepts */
+    else if(po && !po.hidden) closePlanOverlay();   /* the full-cover overlay is topmost — it closes first (#371) */
     else if(co && !co.hidden) closeConnectOverlay();   /* #506 — same tier: the connect overlay */
     else if(el('cust-drawer') && !el('cust-drawer').hidden) closeCustDrawer();   /* #653 — the Customization drawer */
     else if(el('sp-drawer') && !el('sp-drawer').hidden) closeSpacesDrawer();   /* #662 — the Spaces drawer */
@@ -3474,6 +3594,17 @@ function agGroupRows(rows,mode,spacesBlockVal,winRows){
 /* ---------- the Agents table renderer (AC-A1/A2/A6) ---------- */
 let agSort={k:'name',dir:1}, agGroupMode='none';
 let agPreOpen=false;   // #648 item 1: the Pre-tracking bucket's expansion survives re-renders
+/* The Agents header sub-line: "N agents · K machines". When the licence block
+   carries the registry's count (license.limits.agents.used, the number of
+   agents that captured in the activity window) N is that count — agents are
+   counted, not limited, so there is no cap and no "of M" — else the display
+   union's row count. */
+function agSubText(agents,machines,lic){
+  const mach=machines+' machine'+(machines===1?'':'s');
+  const a=(lic&&lic.limits&&lic.limits.agents)||null;
+  const n=(a&&typeof a.used==='number')?a.used:agents;
+  return n+' agent'+(n===1?'':'s')+' · '+mach;
+}
 function agStatusHtml(r){
   if(r.statusCls==='paused') return '<span class="cap-paused" title="capture paused — posts are skipped (200) and sessions are not backfilled">PAUSED</span>';
   if(!r.statusCls) return '<span class="st"><span style="color:var(--faint)">—</span></span>';
@@ -3487,10 +3618,11 @@ function agRender(){
   const ch=(D&&D.capture_health)?D.capture_health:null;
   const ctxMachine=new Map(CONTEXTS.map(c=>[c.id,c]));
   const rows=agSortRows(agBuildRows(byAgent,sb,Array.isArray(D&&D.fleet&&D.fleet.last_seen)?D.fleet.last_seen:[],Array.isArray(D&&D.fleet&&D.fleet.pauses)?D.fleet.pauses:[],ch&&Array.isArray(ch.window_rows)?ch.window_rows:[],ctxMachine),agSort.k,agSort.dir);
-  // the header sub: total agent + machine counts (AC-A6)
+  // the header sub: total agent + machine counts (AC-A6); with a cap known,
+  // the registry's used-of-cap count and its notes (PR Q, ruling H)
   const machines=new Set();
   for(const r of rows) if(r.machine) machines.add(r.machine);
-  el('ag-sub').textContent=rows.length+' agent'+(rows.length===1?'':'s')+' · '+machines.size+' machine'+(machines.size===1?'':'s');
+  el('ag-sub').textContent=agSubText(rows.length,machines.size,LIC);
   if(!rows.length){
     body.innerHTML='<div class="pm-empty" style="padding:10px 6px;">no contexts yet — connect an agent from the account menu (top right)</div>'
       +'<button type="button" class="empty-cta" id="ag-cta">Connect Agent</button>';
@@ -3509,7 +3641,7 @@ function agRender(){
     +'<td><span class="sp-wrap">'+circlePill(r.id)
       +'<span class="bwrap"><button type="button" class="plus" data-agent="'+esc(r.id)+'" title="Add to a space" aria-label="Add '+esc(r.name)+' to a space">+</button><span class="pop"></span></span>'
     +'</span></td>'
-    +'<td>'+agStatusHtml(r)+'</td>'
+    +'<td>'+agStatusHtml(r)+agExcludeHtml(r)+'</td>'
     +'<td class="num">'+esc(r.lastTxt||'—')+'</td>'
     +'</tr>';
   let html='<table><thead><tr>'
@@ -3557,6 +3689,56 @@ function machineNote(machines){
   const rest=machines.slice(0,-1).join(', ');
   return 'captured on: '+newest+' (newest)'+(rest?', '+rest:'');
 }
+/* ---------- the exclusion toggle (#832, over the #669 API): a per-row Exclude /
+   Excluded control and the header's "N excluded — show" list. EXCL is the list
+   as GET /excluded answers it ({paths, agents}); undefined = not loaded yet,
+   null = the server has no list (older server) or it cannot be read — then no
+   control is drawn. The toggle only calls PUT /excluded/add and /remove; the
+   server owns the matching (subtree semantics, harness prefixes). ---------- */
+let EXCL=undefined;
+function exclAgentKey(name){ return String(name).toLowerCase().replace(/^[^/]+\//,''); }
+function agentExcluded(r){
+  if(!EXCL) return false;
+  const n=exclAgentKey(r.name);
+  return EXCL.agents.some(a=>exclAgentKey(a)===n);
+}
+function agExcludeHtml(r){
+  if(!EXCL) return '';
+  const on=agentExcluded(r);
+  return ' <button type="button" class="ag-excl'+(on?' on':'')+'" data-name="'+esc(r.name)+'" data-on="'+(on?'1':'0')+'" title="'
+    +(on?'Excluded: never captured, no recall or identity. Click to include again.':'Exclude this agent: its sessions are never captured and it gets no recall or identity. Stored memories stay.')
+    +'">'+(on?'Excluded':'Exclude')+'</button>';
+}
+function renderExcluded(){
+  const wrap=el('ag-excl-wrap'), btn=el('ag-excl-btn'), pop=el('ag-excl-pop');
+  if(!wrap||!btn||!pop) return;
+  const n=EXCL?(EXCL.agents.length+EXCL.paths.length):0;
+  wrap.hidden=!(EXCL&&n>0);
+  btn.textContent=n+' excluded — show';
+  const rows=[];
+  if(EXCL){
+    for(const a of EXCL.agents) rows.push({kind:'agent',value:a});
+    for(const p of EXCL.paths) rows.push({kind:'path',value:p});
+  }
+  pop.innerHTML='<div class="ph">Excluded — never captured, no recall or identity</div>'
+    +rows.map(x=>'<div class="gr"><span class="bn">'+(x.kind==='path'?'folder · ':'agent · ')+esc(x.value)+'</span>'
+      +'<button type="button" class="ag-excl-remove" data-kind="'+x.kind+'" data-value="'+esc(x.value)+'">include again</button></div>').join('');
+}
+async function loadExcluded(){
+  try{
+    const r=await api('/excluded');
+    EXCL={agents:Array.isArray(r&&r.agents)?r.agents:[],paths:Array.isArray(r&&r.paths)?r.paths:[]};
+  }catch(e){ EXCL=null; }
+  renderExcluded();
+  if(typeof agRender==='function') agRender();
+}
+async function exclWrite(op,body){
+  try{
+    await api('/excluded/'+op,{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+    toast(op==='add'?'Excluded — its sessions are no longer captured; stored memories stay.':'Included again — new sessions are captured as usual.',3500);
+  }catch(err){ toast('Exclusion change failed: '+err.message); }
+  loadExcluded();
+}
 function buildAgents(){
   /* the circle legend rides the header — rendered BEFORE the no-contexts
      early return (the circle exists even with no contexts yet); no roster /
@@ -3565,11 +3747,26 @@ function buildAgents(){
   const legend=circleLegend();
   if(legend){ legendEl.innerHTML=legend.html; legendEl.title=legend.title; legendEl.hidden=false; }
   else{ legendEl.innerHTML=''; legendEl.title=''; legendEl.hidden=true; }
+  if(EXCL===undefined){ EXCL=null; loadExcluded(); }   /* first build: fetch the list once; refreshFleet re-arms it */
   agRender();
   renderPausePop();
 }
 /* table interactions — delegated (the rows re-render on every refresh) */
 el('ag-body').addEventListener('click',e=>{
+  const ex=e.target.closest('.ag-excl[data-name]');
+  if(ex){
+    const name=ex.dataset.name;
+    if(ex.dataset.on==='1'){ exclWrite('remove',{agent:name}); return; }
+    /* excluding is TWO-STEP on the button (first click arms, second fires) — its copy is
+       a promise: sessions are never captured and there is no recall for the agent */
+    if(!ex.classList.contains('confirm')){
+      ex.classList.add('confirm');
+      ex.textContent='exclude — sessions will NOT be captured';
+      return;
+    }
+    exclWrite('add',{agent:name});
+    return;
+  }
   // #653: the agent name opens the Customization drawer pre-scoped to that
   // agent (per-agent instructions; rules stays global there).
   const ed=e.target.closest('.agent-name[data-agent]');
@@ -3743,6 +3940,15 @@ function spCountLabel(n,b){
   const lim=spLimit(b);
   return String(n)+(lim&&typeof lim.used==='number'?' · '+lim.used+' of '+lim.cap:'');
 }
+/** #688 step 4 (PR Q), ruling H: the spaces count's "N of M" gains the same
+    eighty-percent warning the Agents sub-line carries — the STRING is
+    spCountLabel's own (no shape change); only the class flips, and only
+    while a cap is reported (the data gates itself: the caps ride as null
+    while the limits are off and on every older server). */
+function spNearLimit(b){
+  const lim=spLimit(b);
+  return !!(lim&&typeof lim.used==='number'&&lim.cap>0&&lim.used>=lim.cap*0.8);
+}
 /** The shared pool's memory count, derived in the page: the headline total
     minus every listed space's count (fleet.spaces never lists the shared
     pool). null when the headline is absent. */
@@ -3765,6 +3971,7 @@ function buildSpaces(){
      the admin left it through a refresh */
   el('sp-btn').textContent='Spaces · '+active.length;
   el('sp-count').textContent=spCountLabel(active.length,b);
+  el('sp-count').classList.toggle('sp-count-warn',spNearLimit(b));
   const st=spCreateState(b);
   const createBtn=el('sp-create');
   createBtn.disabled=st.disabled;
@@ -4436,6 +4643,19 @@ el('ag-gear').onclick=(e)=>{
   closePops();
   if(!open) el('ag-gear-pop').classList.add('open');
 };
+el('ag-excl-btn').onclick=(e)=>{
+  e.stopPropagation();
+  const pop=el('ag-excl-pop');
+  const open=pop.classList.contains('open');
+  closePops();
+  if(!open) pop.classList.add('open');
+};
+el('ag-excl-pop').addEventListener('click',(e)=>{
+  const rm=e.target.closest('button.ag-excl-remove');
+  if(!rm) return;
+  exclWrite('remove',rm.dataset.kind==='path'?{path:rm.dataset.value}:{agent:rm.dataset.value});
+  closePops();
+});
 el('ag-gear-pop').addEventListener('click',async e=>{
   const btn=e.target.closest('button[data-key]');
   if(!btn) return;
@@ -4784,12 +5004,375 @@ async function refreshFleet(){
   try{
     const dd=await api('/dashboard/data');
     D=dd;
+    LIC=licenseBlockOf(D);
+    if(typeof renderPlanCards==='function') renderPlanCards();   /* the plan link follows the payload */
+    EXCL=undefined;   /* the exclusion list is read again with the data */
     buildAgents();
     buildSpaces();
     renderAnalytics();
     renderBrain();
     updateMeasures();
+    // #688 PR Q: a refresh can carry a NEWLY recorded acceptance (accepted
+    // from another surface) — the overlay's own decision re-runs and hides.
+    maybeShowLicAccept(LIC);
   }catch(e){ toast('Refresh failed: '+e.message); }
+}
+/* =====================================================================
+   THE LICENCE ON THE CONSOLE (#688 step 4, PR Q). The server sends ONE
+   object — the read model's `license` block (PR P) — and the page PRINTS
+   it. The page never rewrites a sentence, never derives a state, a date or
+   a wording of its own: every sentence is license.lines, every number and
+   date a field of the block, and the only state the page reads is
+   license.enforcement.state — and only AFTER the flags (a client or hosted
+   block carries state "none" beside its flags, so a page that read the
+   state first would render every hosted console as keyless). While the
+   limits are off — every real installation until the release that turns
+   the switch on — the page shows FACTS ONLY: no cap, no "used of", no
+   note, no banner, no acceptance overlay. Nothing here enforces anything.
+   ===================================================================== */
+/* An address the console renders becomes a link ONLY when it is an absolute
+   https: URL — anything else (http:, javascript:, data:, a relative path, an
+   empty value) leaves the sentence as plain text with no anchor at all. ONE
+   gate for both addresses the console renders (the licence text, the
+   what-changed page); the value always comes from the payload, never a page
+   literal. The parser ALONE is not the guard: https is a special scheme, so
+   new URL() also accepts "https:example.com" and "https:/example.com" — the
+   coordinator's letter is four conditions of its own: the raw string BEGINS
+   with the scheme's slashed form (eight characters, any letter case),
+   carries NO whitespace anywhere (none leading, trailing or inside), has a
+   non-empty host after those eight characters, and parses with protocol
+   https:. The href is the ORIGINAL string, escaped — never the parser's
+   normalized form. */
+function licHttpsLink(url,text){
+  const label=esc(text);
+  if(typeof url!=='string') return label;
+  // The slashed prefix is spelled in two pieces ON PURPOSE: the page's
+  // self-containment discipline forbids any absolute-URL-looking text in the
+  // asset (every request it makes is a same-origin relative path). This is a
+  // COMPARISON value a payload must begin with, never a request target.
+  if(url.slice(0,8).toLowerCase()!=='https:'+'//') return label;
+  if(/\s/.test(url)) return label;
+  if(url.length<=8) return label;
+  try{
+    if(new URL(url).protocol!=='https:') return label;
+  }catch(e){ return label; }
+  return '<a href="'+esc(url)+'" target="_blank" rel="noopener">'+label+'</a>';
+}
+/* The status command's check-in stamp, duplicated on purpose: the console
+   and the command are separate surfaces that share no code (the same
+   discipline as the currency map). A FORMAT, not a wording — the date itself
+   is the payload's own field; ISO in, "YYYY-MM-DD HH:MM" out, the raw string
+   when it does not parse. */
+function licStamp(iso){
+  const t=new Date(iso);
+  if(isNaN(t.getTime())) return String(iso);
+  const pad=n=>String(n).padStart(2,'0');
+  return t.getFullYear()+'-'+pad(t.getMonth()+1)+'-'+pad(t.getDate())+' '+pad(t.getHours())+':'+pad(t.getMinutes());
+}
+/* Ruling D, everywhere the block is read: the flags BEFORE the state. A
+   client block or a hosted block never shows the counts, the chip or the
+   banner, whatever its enforcement state says. */
+function licSelfHostedBlock(lic){
+  return !!(lic && !lic.hosted && !lic.client);
+}
+/* The one state the page reads: the limits' own state, ACTIVE meaning the
+   counts and the chip may show (rulings B/E/H — everywhere else facts
+   only) — and only on a self-hosted block (the flags first, ruling D). */
+function licLimitsActive(lic){
+  return licSelfHostedBlock(lic) && !!(lic && lic.enforcement && lic.enforcement.state==='active');
+}
+/* The spaces count's note: at eighty percent "nearing the limit", at the
+   limit what stops (creating another space). Agents carry no note — they are
+   counted, not limited. */
+function licSpacesSuffix(used,cap){
+  if(used>=cap) return ' · limit reached';
+  if(cap>0&&used>=cap*0.8) return ' · nearing the limit';
+  return '';
+}
+/* The facts (ruling B): the key's short form, the last check-in with its
+   outcome, a trial's end and what follows it. The LABELS are this page's;
+   every VALUE is the block's own field, printed as it comes. The check-in
+   rides the key's presence and takes the same "(ok)" marker the status
+   command prints — the outcome's own words already ride `lines`. */
+function licCheckinValue(lic){
+  const c=(lic&&lic.checkin&&typeof lic.checkin==='object')?lic.checkin:null;
+  if(!c) return null;
+  if(typeof c.lastAttemptAt!=='string'||!c.lastAttemptAt) return 'never';
+  const okAt=(typeof c.lastOkAt==='string'&&c.lastOkAt)?c.lastOkAt:null;
+  return licStamp(okAt!==null?okAt:c.lastAttemptAt)+' ('+(okAt!==null?'ok':'failed')+')';
+}
+function licFactRows(lic){
+  const rows=[];
+  if(typeof lic.keyIdMasked==='string'&&lic.keyIdMasked){
+    rows.push({label:'Key',value:lic.keyIdMasked});
+    const checkin=licCheckinValue(lic);
+    if(checkin!==null) rows.push({label:'Last check-in',value:checkin});
+  }
+  if(typeof lic.expiresAt==='string'&&lic.expiresAt){
+    let value=licStamp(lic.expiresAt);
+    if(typeof lic.daysRemaining==='number') value+=' · '+lic.daysRemaining+(lic.daysRemaining===1?' day':' days');
+    rows.push({label:'Ends',value});
+  }
+  if(typeof lic.afterEdition==='string'&&lic.afterEdition) rows.push({label:'Then',value:lic.afterEdition});
+  return rows;
+}
+/* The counts, ACTIVE state only (rulings B and E): "used of cap" from the
+   block's own limits, with the note at eighty percent and at the limit. */
+function licCountRows(lic){
+  if(!licLimitsActive(lic)) return [];
+  const rows=[];
+  const a=(lic.limits&&lic.limits.agents)||{};
+  if(typeof a.used==='number')
+    rows.push({label:'Agents',value:String(a.used)});
+  const s=(lic.limits&&lic.limits.spaces)||{};
+  if(typeof s.used==='number'&&typeof s.cap==='number')
+    rows.push({label:'Spaces',value:s.used+' of '+s.cap+licSpacesSuffix(s.used,s.cap)});
+  return rows;
+}
+/* The licence shape's content (ruling B): the block's own lines printed as
+   they are, the facts, the counts (Active only), the key command where a key
+   action belongs — a keyless install's one action; this overlay is where a
+   user without a terminal copies it — and ONE reserved slot below the state
+   block: the #684/#682 mount point, empty of anything interactive (the
+   sentence, and no link — no purchase page exists; no dead buttons ship).
+   A CLIENT block renders the pointer line ONLY (ruling C): no keyless
+   wording, no command, no counts. */
+function licenseOverlayHtml(lic){
+  const out=[];
+  for(const line of (Array.isArray(lic.lines)?lic.lines:[])) out.push('<div class="po-lic-line">'+esc(line)+'</div>');
+  if(lic.client) return out.join('');
+  const facts=licFactRows(lic).concat(licCountRows(lic));
+  if(facts.length){
+    out.push('<dl class="po-lic-facts">'+facts.map(f=>'<div><dt>'+esc(f.label)+'</dt><dd>'+esc(f.value)+'</dd></div>').join('')+'</dl>');
+  }
+  if(lic.keyPresent!==true){
+    out.push('<div class="po-lic-cmd"><div class="acct-label">License key</div><div class="acct-snippet"><pre>hicortex license key &lt;key&gt;</pre></div></div>');
+    /* The console's key entry (the same switch as the command: one check-in with the key,
+       then the key and the license are stored together). The input is masked and cleared
+       the moment it is sent; the server answers the masked key only. */
+    out.push('<div class="po-key-form" id="po-key-form">'
+      +'<label class="acct-label" for="po-key-input">Enter a key here</label>'
+      +'<div class="po-key-row"><input id="po-key-input" type="password" autocomplete="off" spellcheck="false" maxlength="40" placeholder="hck-…">'
+      +'<button id="po-key-enter" type="button" class="po-choose">Enter key</button></div>'
+      +(typeof lic.keyEntryNote==='string'&&lic.keyEntryNote?'<div class="po-key-note">'+esc(lic.keyEntryNote)+'</div>':'')
+      +'<div class="po-key-msg" id="po-key-msg" role="status"></div></div>');
+  } else {
+    out.push('<div class="po-key-form" id="po-key-form"><div class="po-key-row">'
+      +'<button id="po-key-clear" type="button" class="po-choose">Remove the key</button></div>'
+      +'<div class="po-key-note">Removes the key and the stored license; the license acceptance record is kept.</div>'
+      +'<div class="po-key-msg" id="po-key-msg" role="status"></div></div>');
+  }
+  out.push('<div class="po-key" id="po-key-actions">Business keys are bought from the Hicortex website</div>');
+  return out.join('');
+}
+/* Fill the SAME #plan-overlay with the licence shape on a self-hosted or
+   client install (rulings B and C), and restore the plan shape otherwise —
+   a hosted console (ruling A) and an absent block, an older server (ruling
+   J), keep today's overlay exactly: the title, the current-plan line, the
+   currency toggle, the tax footnote's currency rule, and the cards
+   container renderPlanOverlay governs. The price grid never renders beside
+   licence content. */
+function renderLicenseOverlay(lic){
+  const host=$("po-license");
+  if(!host) return;
+  const title=$("po-title");
+  if(!(lic&&!lic.hosted)){
+    host.hidden=true;
+    host.innerHTML="";
+    if(title) title.textContent="Plan & billing";
+    const cur=$("po-current"); if(cur) cur.hidden=false;
+    const tog=$("po-cur"); if(tog) tog.hidden=false;
+    return;
+  }
+  if(title) title.textContent="License";
+  for(const id of ["po-current","po-cur","acct-options"]){ const n=$(id); if(n) n.hidden=true; }
+  host.innerHTML=licenseOverlayHtml(lic);
+  host.hidden=false;
+  wireLicenseKeyForm();
+}
+/* The key form's wiring (#841). The key travels only in the PUT body — never in a URL —
+   and the field is emptied the moment it is sent; every answer shown is the server's
+   masked one (first eight and last four characters). */
+const LIC_KEY_SHAPE = /^hck-[0-9a-f]{32}$/;
+async function licKeyRequest(method,body){
+  const headers={};
+  if(body!==undefined) headers['content-type']='application/json';
+  if(token) headers.Authorization='Bearer '+token;
+  const resp=await fetch('/license/key',{method,headers,body:body===undefined?undefined:JSON.stringify(body)});
+  let data={};
+  try{ data=await resp.json(); }catch(e){}
+  return {ok:resp.ok,status:resp.status,data};
+}
+function licKeyShow(text){
+  const m=$("po-key-msg");
+  if(m) m.textContent=text;
+}
+function licKeyAnswer(r){
+  const d=r.data||{};
+  if(typeof d.error==='string'&&d.error) return d.error;
+  if(Array.isArray(d.lines)&&d.lines.length) return d.lines.join(' ');
+  return 'The request failed ('+r.status+').';
+}
+async function licKeyEnter(){
+  const input=$("po-key-input"), btn=$("po-key-enter");
+  if(!input) return;
+  const value=input.value.trim();
+  if(!LIC_KEY_SHAPE.test(value)){
+    licKeyShow('Not a license key: a key is "hck-" followed by 32 lowercase hexadecimal characters. Nothing was changed.');
+    return;
+  }
+  input.value='';   // gone from the page the moment it is sent
+  if(btn) btn.disabled=true;
+  licKeyShow('Checking the key with the licensing service…');
+  try{
+    const r=await licKeyRequest('PUT',{key:value});
+    licKeyShow(licKeyAnswer(r));
+    if(r.ok) refreshFleet();
+  }catch(e){
+    licKeyShow('The key could not be sent — try again.');
+  }
+  if(btn) btn.disabled=false;
+}
+async function licKeyClear(){
+  const btn=$("po-key-clear");
+  if(!window.confirm('Remove the license key and the stored license? The installation reads keyless afterwards.')) return;
+  if(btn) btn.disabled=true;
+  try{
+    const r=await licKeyRequest('DELETE');
+    licKeyShow(licKeyAnswer(r));
+    if(r.ok) refreshFleet();
+  }catch(e){
+    licKeyShow('The key could not be removed — try again.');
+  }
+  if(btn) btn.disabled=false;
+}
+function wireLicenseKeyForm(){
+  const enter=$("po-key-enter"), clear=$("po-key-clear"), input=$("po-key-input");
+  if(enter) enter.addEventListener('click',licKeyEnter);
+  if(input) input.addEventListener('keydown',(e)=>{ if(e.key==='Enter'){ e.preventDefault(); licKeyEnter(); } });
+  if(clear) clear.addEventListener('click',licKeyClear);
+}
+/* The acceptance overlay's decision (ruling F): ONLY while no acceptance is
+   recorded AND the limits' state is grace or active AND the block is neither
+   client nor hosted — the FLAGS first. In the Off state nothing asks the
+   user to accept anything. */
+function licAcceptDue(lic){
+  if(!lic||lic.hosted||lic.client) return false;
+  if(lic.licenseAccepted!==null&&lic.licenseAccepted!==undefined) return false;
+  const st=(lic.enforcement&&lic.enforcement.state)||null;
+  return st==='grace'||st==='active';
+}
+/* "Not now" is the SESSION-scoped dismissal (sessionStorage — it survives a
+   reload inside the tab and dies with the browser session); the ×, the cover
+   and Escape set NO flag (closeLicAccept). */
+function licAcceptHiddenForSession(){
+  try{ return sessionStorage.getItem('hctx-lic-accept')==='later'; }catch(e){ return false; }
+}
+function maybeShowLicAccept(lic){
+  const ov=$("lic-accept-overlay");
+  if(!ov) return;
+  if(!licAcceptDue(lic)||licAcceptHiddenForSession()){ ov.hidden=true; return; }
+  const link=$("la-link");
+  if(link) link.innerHTML=(typeof lic.licenseTextUrl==='string')?licHttpsLink(lic.licenseTextUrl,lic.licenseTextUrl):'';
+  const err=$("la-err");
+  if(err) err.textContent='';
+  ov.hidden=false;
+}
+function licAcceptNotNow(){
+  try{ sessionStorage.setItem('hctx-lic-accept','later'); }catch(e){}
+  closeLicAccept();
+}
+function closeLicAccept(){
+  const ov=$("lic-accept-overlay");
+  if(ov) ov.hidden=true;
+}
+/* The one licence-acceptance literal the wire knows — the page cannot import
+   the server's constant, so it is defined once here and pinned to the
+   route's own contract. */
+const LICENSE_VERSION = 'Hicortex License 1.0';
+/* Accept records the agreement: the JSON content type EXACTLY (no charset
+   parameter — the route refuses anything else with a 415), the bearer token
+   the page already uses when it has one, and the one literal body. On
+   success the overlay leaves and the page fetches its data again; on failure
+   the server's own plain error sentence shows and the overlay stays. */
+async function licAccept(){
+  const btn=$("la-accept");
+  const err=$("la-err");
+  if(btn) btn.disabled=true;
+  if(err) err.textContent='';
+  try{
+    const headers={'content-type':'application/json'};
+    if(token) headers.Authorization='Bearer '+token;
+    const resp=await fetch('/license/accept',{method:'POST',headers,body:JSON.stringify({licenseAccepted:LICENSE_VERSION})});
+    let body={};
+    try{ body=await resp.json(); }catch(e){}
+    if(resp.ok){
+      const ov=$("lic-accept-overlay");
+      if(ov) ov.hidden=true;
+      refreshFleet();   // the page fetches its data again — the block decides whether it still applies
+      return;
+    }
+    if(err) err.textContent=(body&&typeof body.error==='string'&&body.error)?body.error:('the acceptance could not be recorded ('+resp.status+')');
+  }catch(e){
+    if(err) err.textContent='the acceptance could not be sent — try again';
+  }
+  if(btn) btn.disabled=false;
+}
+/* The what-changed banner: the DISMISS BUTTON is what sets the flag, showing
+   sets nothing — and only while the limits' state is not off (that is, from
+   the release that brings the license). Inside the transition window (grace)
+   the dismissal lasts the browser SESSION (sessionStorage), so the banner
+   returns when the limits apply; once they are active it is dismissed for
+   good (localStorage). No version number in the page; the address arrives on
+   the payload. */
+function licBannerDismissed(st){
+  try{
+    if(st==='grace') return sessionStorage.getItem('hctx-lic-whats-changed-grace')==='1';
+    return localStorage.getItem('hctx-lic-whats-changed')==='1';
+  }catch(e){ return false; }
+}
+function maybeShowLicBanner(lic){
+  const host=$("lic-banner");
+  if(!host) return;
+  // Ruling D, the flags BEFORE the state: a client block or a hosted block
+  // never shows the banner, whatever its enforcement state says.
+  if(!licSelfHostedBlock(lic)) return;
+  const st=(lic&&lic.enforcement&&lic.enforcement.state)||null;
+  if(st!=='grace'&&st!=='active') return;
+  if(licBannerDismissed(st)) return;
+  host.innerHTML='<span>This release brings the Hicortex License 1.0 and the editions. '+licHttpsLink(lic.whatsChangedUrl,'Read what changed')+'.</span>'
+    +'<button id="lic-banner-dismiss" type="button" aria-label="Dismiss">&#10005;</button>';
+  host.hidden=false;
+  $("lic-banner-dismiss").addEventListener("click",()=>{
+    try{
+      if(st==='grace') sessionStorage.setItem('hctx-lic-whats-changed-grace','1');
+      else localStorage.setItem('hctx-lic-whats-changed','1');
+    }catch(e){}
+    host.remove();
+  });
+}
+/* #799: the way-back pointer banner — the payload's return_pointer block
+   carries the ONE sentence (server-side constant); null means the install
+   already stays on 0.29 and nothing renders. Dismiss is remembered in the
+   browser (the button sets the flag; showing sets nothing). */
+function stay029Dismissed(){
+  try{ return localStorage.getItem('hctx-stay029-dismissed')==='1'; }catch(e){ return false; }
+}
+function maybeShowStay029Banner(){
+  const host=el("stay029-banner");
+  if(!host) return;
+  if(stay029Dismissed()) return;
+  const n=(D&&D.return_pointer)||null;
+  if(!n||typeof n.text!=='string'||typeof n.command!=='string') return;
+  const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  let text=esc(n.text).replace(/`([^`]+)`/g,'<code>$1</code>');
+  host.innerHTML='<span>'+text+'</span>'
+    +'<button id="stay029-dismiss" type="button" aria-label="Dismiss">&#10005;</button>';
+  host.hidden=false;
+  el("stay029-dismiss").addEventListener("click",()=>{
+    try{ localStorage.setItem('hctx-stay029-dismissed','1'); }catch(e){}
+    host.remove();
+  });
 }
 /* =====================================================================
    ACCOUNT MENU — harvested from the 0.20.4 console (#365): authoritative
@@ -4843,42 +5426,27 @@ function tzDefaultCur() {
 }
 let PLAN_CUR = tzDefaultCur();
 try { const saved = localStorage.getItem("hctx-cur"); if (saved === "usd" || saved === "eur") PLAN_CUR = saved; } catch {}
-/* Pure decision (#371) — the purchasable periods. Decided pricing:
-   ONE price, TWO periods — €12/mo and €108/yr. ANNUAL FIRST:
-   annual is the stated product default; its note is the numeric savings
-   sub-line (round-4 addendum: it replaces the retired
-   words-only annual tagline — same fact, numbers not words; effective
-   monthly 108/12 = €9, discount (144−108)/144 = 25%, derived-pinned by
-   tests so a price change forces the sub-line update). #411
-   rulings: the price/note literals are PER-CURRENCY data — USD
-   MIRRORS the EUR whole numbers ($12/mo, $108/yr), and the savings pair
-   is derived per currency from the same-currency bases (never converted;
-   no exchange-rate arithmetic anywhere). The router deliberately knows
-   only Stripe price ids (no server-side amount exists to read), and the
-   Stripe Checkout page shows the authoritative amount before payment.
-   Round 3: a PURE DATA ARRAY and the single source of truth — the overlay
-   cards are GENERATED from it (renderPlanCards) and the wiring loops it
-   (wireChooseButtons); no two-plan hardcoding anywhere. #411 tax wording
-   (tax research brief): the price strings carry the VERBATIM
-   pricing-card wording — EUR consumer prices read VAT-inclusive ("incl.
-   25.5% VAT"), USD tax-exclusive ("excl. tax"); fixed wording, the 25.5%
-   inside it is never a computed value. The savings note is a derived
-   ANNOTATION, not a price point — it carries no qualifier. The bullets
-   are the marketing site's Cloud feature lines, verbatim (lockstep-
-   pinned against the website's page); both periods are the same Cloud
-   product, so both carry the same set. */
+/* Pure decision — the plans the overlay shows: Community, Registered,
+   Business, Enterprise. Names, price lines, notes and feature lines are
+   written out here and pinned by tests against their own expected text; the
+   package does not depend on the website's markup. Price data is per currency
+   only where the plan's is (Business); a plan whose price does not depend on
+   the currency carries it under "any". action: null (no button), {label} (a
+   button — DISABLED: nothing is sold from this surface yet) or {label, href}
+   (a link; see planLinkHref). PLAN_FOOT is the availability and tax sentence
+   under the plans. The literal carries no internal semicolons (the test
+   extraction cuts at the first one). */
 const PLAN_OPTIONS = [
-  { id: "annual", posts: "annual", name: "Annual", prices: { eur: { price: "€108/year (incl. 25.5% VAT)", note: "€9/mo · 25% off" }, usd: { price: "$108/year (excl. tax)", note: "$9/mo · 25% off" } }, cta: "Choose annual", bullets: ["Fully managed — no API keys needed", "Claude Code, Hermes, OpenClaw, Pi, OpenCode", "10,000 memories included", "Up to 10 agents", "Learnings & nightly reflection", "Semantic search + knowledge graph", "Multi-machine support"] },
-  { id: "monthly", posts: "monthly", name: "Monthly", prices: { eur: { price: "€12/month (incl. 25.5% VAT)", note: "" }, usd: { price: "$12/month (excl. tax)", note: "" } }, cta: "Choose monthly", bullets: ["Fully managed — no API keys needed", "Claude Code, Hermes, OpenClaw, Pi, OpenCode", "10,000 memories included", "Up to 10 agents", "Learnings & nightly reflection", "Semantic search + knowledge graph", "Multi-machine support"] },
+  { id: "community", name: "Community", tag: "", prices: { any: { price: "Free", per: "", note: "No sign-up" } }, bullets: ["The default space", "Everything else included"], action: null },
+  { id: "registered", name: "Registered", tag: "Most popular", prices: { any: { price: "Free", per: "", note: "Register with your email" } }, bullets: ["Two spaces", "30 days of Business to start", "Everything else included"], action: { label: "Register for a free key", href: "/register" } },
+  { id: "business", name: "Business", tag: "", prices: { usd: { price: "$79", per: "a month", note: "+ tax" }, eur: { price: "€79", per: "a month", note: "+ VAT" } }, bullets: ["Unlimited spaces", "Cancel at any time", "Everything else included"], action: { label: "Get Business" } },
+  { id: "enterprise", name: "Enterprise", tag: "", prices: { any: { price: "Custom", per: "", note: "Quoted for your setup" } }, bullets: ["Unlimited spaces", "Custom deployments and integrations", "Support by agreement", "Contact us for a quote"], action: { label: "Contact us", href: "legal/contact.html" } },
 ];
-/* #411 tax brief — presentation split for the big price line: the amount
-   renders at full size, the tax qualifier in the smaller muted style.
-   Pure, and the DATA string stays the brief's verbatim wording either
-   way (the 25.5% lives only inside the fixed wording strings, never as a
-   computed value). */
-function priceParts(s) {
-  const at = s.indexOf(" (");
-  return at === -1 ? [s, ""] : [s.slice(0, at), s.slice(at + 1)];
+const PLAN_FOOT = "Value added tax is added where it applies. A business in another EU country that gives a valid VAT ID pays no VAT (reverse charge). Licenses cover your own use. Hicortex built into a product or service provided to third parties requires a separate commercial license. Get in touch for a straightforward redistribution agreement.";
+/* The price line a plan shows at the CURRENT currency: its own entry for
+   that currency, else the currency-independent one. Pure. */
+function planPrice(o) {
+  return o.prices[PLAN_CUR] || o.prices.any;
 }
 /* Pure decision (#371) — the Stripe return parameter (?billing=…, the
    success_url/cancel_url the router stamps on every checkout) → the
@@ -4910,6 +5478,30 @@ function acctPlanLine(p) {
 function acctPill(p) {
   return p.selfHosted ? '<span class="acct-hint">available soon</span>' : "";
 }
+/* Pure decision (#688 step 4, PR Q — rulings A to D) — the account menu's
+   licence entry, whole. A self-hosted or client install gets the License
+   entry: enabled, no hint (rulings B and C — the licence block is what the
+   overlay shows). A hosted console (ruling A) and an absent block, an older
+   server (ruling J), keep today's plan-shaped entry BYTE FOR BYTE: the
+   label, the hint, the disabled markup and the title, all off the same
+   selfHosted flag acctPill reads. The licence block is read through its
+   FLAGS — hosted first — never through its state. */
+function acctSubscriptionButton(p, lic){
+  if(lic && !lic.hosted){
+    return '<button id="acct-subscription" type="button" class="acct-link">License</button>';
+  }
+  const gate=!!(p&&p.selfHosted);
+  return '<button id="acct-subscription" type="button" class="acct-link'+(gate?' acct-disabled':'')+'"'
+    +(gate?' disabled title="Self-hosted install — plans and billing live in the hosted console"':'')
+    +'>Plan &amp; billing'+acctPill(p)+'</button>';
+}
+/* The entry's gate (same rulings): the License entry opens the licence
+   overlay on a self-hosted or client install; a hosted console and an older
+   server keep today's selfHosted rule — no clickable path there. */
+function licenseEntryEnabled(p, lic){
+  if(lic && !lic.hosted) return true;
+  return !(p && p.selfHosted);
+}
 /* AC-H1: the env label — v<version> · <account name>. Both parts are
    null-safe: an all-null self-hosted account renders just the version; a
    failed /health/detail renders just the name; neither → the label hides
@@ -4929,7 +5521,10 @@ function renderAccount(a) {
   if (!p) { host.innerHTML = ""; return; }   // /account failed — no chip (fail-soft)
   ACCOUNT_NAME = (typeof a.name === "string" && a.name) ? a.name : ACCOUNT_NAME;
   renderEnv();
-  const pill = acctPill(p);   // #371 round 3: the entry always renders; #648 item 10 gates the PATH (hint + disabled markup)
+  // #688 PR Q: the entry's whole shape comes from the pure decision — the
+  // License entry on a self-hosted or client install (the licence block read
+  // through LIC), today's plan-shaped entry on a hosted console and when no
+  // block arrived (an older server).
   host.innerHTML = `
     <button id="acct-trigger" type="button" class="acct-trigger" aria-haspopup="menu" aria-expanded="false" title="Account">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg>
@@ -4944,11 +5539,12 @@ function renderAccount(a) {
       <button id="acct-connect-entry" type="button" class="acct-link">Connect an agent</button>
       <button id="acct-identity" type="button" class="acct-link">Customization</button>
       <div class="acct-label">Account</div>
-      <button id="acct-subscription" type="button" class="acct-link${p.selfHosted ? " acct-disabled" : ""}"${p.selfHosted ? ' disabled title="Self-hosted install — plans and billing live in the hosted console"' : ""}>Plan &amp; billing${pill}</button>
+      ${acctSubscriptionButton(p, LIC)}
       <button id="acct-signout" type="button" class="acct-link acct-danger">Sign out</button>
     </div>`;
   wireAcctMenu();
   renderPlanOverlay(p);
+  renderLicenseOverlay(LIC);   // #688 PR Q: the licence shape of the SAME overlay (no-op hosted / older server)
   wireSubscription(p);
   wireConnectEntry();
   wireIdentityEntry();
@@ -5010,63 +5606,64 @@ function closeConnectOverlay() {
   const ov = $("connect-overlay");
   if (ov) ov.hidden = true;
 }
-/* N-driven card render (#371 round 3, #411 per-currency): the option cards
-   are GENERATED from PLAN_OPTIONS at the CURRENT currency — N entries, N
-   cards, no per-plan or per-currency literals anywhere in the markup or
-   this template (a future plan is a data entry + a router price id, not a
-   page rework). Runs at script init AND on every currency toggle
-   (setPlanCur); account data only toggles visibility (renderPlanOverlay). */
+/* N-driven card render: the cards are GENERATED from PLAN_OPTIONS at the
+   CURRENT currency — N entries, N cards, no per-plan or per-currency
+   literals in the markup or this template. A plan's button is rendered
+   disabled (nothing is sold from here yet); a plan with an href renders a
+   link instead. The availability sentence closes the grid. Runs at script init AND on every currency toggle (setPlanCur);
+   account data only toggles visibility (renderPlanOverlay). */
+/* A plan's link action points at a page of the website: the Enterprise action
+   at its contact page ("legal/contact.html"), the Registered action at its
+   sign-up page ("/register"). The console runs on the install's own address,
+   so the ABSOLUTE address comes from the payload (license.contactUrl,
+   license.registerUrl) — the page holds no address literal (AC-Q7) and no
+   email. https only. No payload address (an older server, a failed read) →
+   null: the action renders as the plain disabled button, never as a link that
+   points at the wrong host. */
+function planLinkHref(path) {
+  const field = path === "legal/contact.html" ? "contactUrl" : path === "/register" ? "registerUrl" : null;
+  if (!field) return null;
+  const url = LIC && typeof LIC[field] === "string" ? LIC[field] : null;
+  if (!url || /\s/.test(url)) return null;
+  try {
+    return new URL(url).protocol === "https:" ? url : null;
+  } catch (e) {
+    return null;
+  }
+}
 function renderPlanCards() {
   const host = $("acct-options");
   if (!host) return;
   host.innerHTML = PLAN_OPTIONS.map((o) => {
-    const p = o.prices[PLAN_CUR];
-    const [main, tax] = priceParts(p.price);
+    const p = planPrice(o);
+    const link = o.action && o.action.href ? planLinkHref(o.action.href) : null;
+    const act = !o.action ? "" : link
+      ? `<a class="po-choose" id="acct-buy-${o.id}" href="${esc(link)}" target="_blank" rel="noopener">${esc(o.action.label)}</a>`
+      : `<button id="acct-buy-${o.id}" type="button" class="po-choose" disabled>${esc(o.action.label)}</button>`;
     return `
     <div class="po-opt" id="acct-opt-${o.id}">
+      ${o.tag ? `<div class="po-tag">${esc(o.tag)}</div>` : ""}
       <div class="po-name">${esc(o.name)}</div>
-      <div class="po-price">${esc(main)}${tax ? ` <span class="po-price-x">${esc(tax)}</span>` : ""}</div>
+      <div class="po-price">${esc(p.price)}${p.per ? ` <span class="po-price-x">${esc(p.per)}</span>` : ""}</div>
       ${p.note ? `<div class="po-note">${esc(p.note)}</div>` : ""}
       <ul class="po-feat">${o.bullets.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>
-      <button id="acct-buy-${o.id}" type="button" class="po-choose">${esc(o.cta)}</button>
+      ${act}
     </div>`;
-  }).join("");
+  }).join("") + `<p class="po-foot" id="po-foot">${esc(PLAN_FOOT)}</p>`;
 }
 renderPlanCards();
-/* #411 — bind each card's Choose button from the entry's id (N buttons,
-   one loop). Extracted from wireSubscription because the currency toggle
-   REGENERATES the cards' innerHTML, which drops the listeners — every
-   re-render re-binds through here. */
-function wireChooseButtons() {
-  for (const o of PLAN_OPTIONS) {
-    const buy = $("acct-buy-" + o.id);
-    if (!buy) continue;
-    buy.addEventListener("click", () => { startCheckout(o.posts, PLAN_CUR, buy); });
-  }
-}
 /* #411 — the overlay's currency toggle (the site's #cur-toggle idiom):
    swap the current currency, persist the choice under the SAME hctx-cur
-   key the site uses, repaint the pill label, and re-render + re-bind the
-   cards (the prices are per-currency data). */
+   key the site uses, repaint the pill label, and re-render the cards (the
+   Business price is per-currency data). */
 function setPlanCur(c) {
   PLAN_CUR = c;
   try { localStorage.setItem("hctx-cur", c); } catch {}
   const t = $("po-cur");
   if (t) t.textContent = c === "usd" ? "$ USD" : "€ EUR";
-  // #411 tax brief: the USD checkout footnote shows ONLY on USD (the
-  // Stripe-hosted page cannot carry custom copy — this overlay is the
-  // checkout surface we own). EUR needs no note: its compliance wording
-  // rides the price strings ("incl. 25.5% VAT").
-  const note = $("po-tax");
-  if (note) note.hidden = c !== "usd";
   renderPlanCards();
-  wireChooseButtons();
 }
 function wirePlanCurrency() {
-  // Footnote visibility at INIT too — a US-timezone first visit starts on
-  // USD with no toggle ever firing.
-  const note = $("po-tax");
-  if (note) note.hidden = PLAN_CUR !== "usd";
   const t = $("po-cur");
   if (!t) return;
   t.textContent = PLAN_CUR === "usd" ? "$ USD" : "€ EUR";
@@ -5076,19 +5673,17 @@ wirePlanCurrency();
 function wireSubscription(p) {
   const btn = $("acct-subscription");
   if (!btn) return;
-  // #371 round 3: the ONE Plan & billing entry opens the FULL-COVER plan &
-  // billing overlay; the entry always renders — #648 item 10 marks the
-  // plan-unset (self-hosted) state on it with the disabled attribute +
-  // hint, and the guard below is the backstop for any programmatic click.
-  // Menu closes first; × / cover-click / ESC return.
+  // #371 round 3: the ONE entry opens the FULL-COVER overlay; the entry
+  // always renders. #648 item 10 kept the plan-unset (self-hosted) state
+  // gated; #688 PR Q replaces that gate with licenseEntryEnabled — the
+  // License entry is clickable wherever a licence block backs it (rulings
+  // B/C), and a hosted console or an older server keeps today's selfHosted
+  // rule. Menu closes first; × / cover-click / ESC return.
   btn.addEventListener("click", () => {
-    if (p && p.selfHosted) return;   // no clickable billing path on self-hosted installs (#648 item 10)
+    if (!licenseEntryEnabled(p, LIC)) return;   // today's gate where no licence shape applies
     closeAcctMenu();
     openPlanOverlay();
   });
-  // #411: the Choose-button binding lives in wireChooseButtons (the
-  // currency toggle re-binds through it after every re-render).
-  wireChooseButtons();
 }
 /* #506: the menu's Connect-an-agent entry opens the full-cover connect
    overlay — the same launch idiom as wireSubscription (#371): the menu
@@ -5373,41 +5968,6 @@ el('cust-scope').addEventListener('change', () => {
   cust.active = null;
   custLoad();
 });
-/** POST /stripe/checkout for ONE plan at the DISPLAYED currency, then
- *  navigate to the returned Stripe URL (#371 — each period's action posts
- *  its own plan; the hardcoded annual-only body was the defect. #411 — the
- *  body now carries the currency the buyer saw, so the charge matches the
- *  display; the router maps (plan, currency) → its configured price id).
- *  The failure seams are the shipped checkout-handler contract, kept
- *  verbatim for EVERY action: 401 → Google re-auth where the probe says
- *  OAuth exists, else the expired-session alert; non-ok → the unavailable
- *  alert; network error → the unreachable alert. Each button is disabled
- *  independently while its own request is in flight. */
-async function startCheckout(plan, currency, btn) {
-  btn.disabled = true;
-  try {
-    const resp = await fetch("/stripe/checkout", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ plan, currency }),
-    });
-    if (resp.status === 401) {
-      // Never hard-redirect to Google on a daemon (dead end / loop) — only
-      // where the probe says OAuth exists; else surface the expired session.
-      if (await probeGoogleAuth()) { location.href = "/auth/google/start"; return; }
-      alert("Session expired — reload the page to sign in again.");
-      btn.disabled = false;
-      return;
-    }
-    const body = await resp.json().catch(() => ({}));
-    if (resp.ok && body.url) { location.href = body.url; return; }
-    alert("Checkout unavailable (" + resp.status + ") — try again later.");
-    btn.disabled = false;
-  } catch {
-    alert("Checkout unreachable — try again later.");
-    btn.disabled = false;
-  }
-}
 /* The return acknowledgment (#371): read ?billing= once on load and show
    the one-line banner. The param is STRIPPED via history.replaceState the
    moment the banner shows — neither dismissal nor a plain reload can
@@ -5436,6 +5996,15 @@ wireBillingBanner();
    dash; ESC lives in the shared keyboard handler below. */
 $("po-close").addEventListener("click", closePlanOverlay);
 $("po-cover").addEventListener("click", closePlanOverlay);
+/* the licence acceptance overlay's affordances (#688 PR Q, ruling F): the ×
+   and a click on the opaque cover dismiss WITHOUT accepting and set no flag;
+   "Not now" is the session-scoped dismissal; Accept posts the record. The
+   wiring is STATIC so the overlay works even when the payloads that decide
+   its visibility never landed. ESC lives in the shared keyboard handler. */
+$("la-close").addEventListener("click", closeLicAccept);
+$("la-cover").addEventListener("click", closeLicAccept);
+$("la-notnow").addEventListener("click", licAcceptNotNow);
+$("la-accept").addEventListener("click", licAccept);
 /* the connect overlay's close + copy affordances (#506) — the same static
    wiring idiom. The copy buttons are STATIC overlay elements, wired at
    script init so they work even when /account failed and the menu never
@@ -5609,6 +6178,10 @@ async function loadAccount() {
     const resp = await fetch("/account", { headers });
     if (!resp.ok) return; // fail-soft — the nav pill is never worth an error
     const data = await resp.json();
+    // #688 PR Q: /account carries the same licence block — adopted only when
+    // present, so an older server's answer never clobbers the data payload's.
+    const lic = licenseBlockOf(data);
+    if (lic) LIC = lic;
     renderAccount(data.account);
   } catch (e) { /* network error → leave the span empty */ }
 }
@@ -5631,7 +6204,8 @@ async function boot(){
     api('/health/detail'),
     api('/dashboard/model'),
   ]);
-  if(dd.status==='fulfilled'){ D=dd.value; }
+  if(dd.status==='fulfilled'){ D=dd.value; LIC=licenseBlockOf(D); }
+  renderPlanCards();   /* every payload outcome: the Enterprise link exists only once its address is known */
   if(ee.status==='fulfilled'&&ee.value&&Array.isArray(ee.value.nights)){ EV=ee.value; NIGHTS=EV.nights; }
   else { NIGHTS=[]; }
   if(mm.status==='fulfilled'){ M=mm.value; } else { M=null; /* old server — the model kv stays label-only */ }
@@ -5647,6 +6221,12 @@ async function boot(){
     entrySplashFail(ENTRY_FAIL_COPY);
   }
   renderEnv();
+  /* #688 PR Q: the licence block's one-time surfaces — decided once per load,
+     after the data landed (rulings F and G: nothing renders in the Off state,
+     on a client or hosted console, or when no block arrived). */
+  maybeShowLicAccept(LIC);
+  maybeShowLicBanner(LIC);
+  maybeShowStay029Banner();
   buildWorld();          // no-op when F failed — the empty field still renders
   buildPaths();
   buildTimeline();

@@ -49,7 +49,7 @@ const round4 = (v: number): number => Math.round(v * 10000) / 10000;
 
 /** Inclusive window start (UTC YYYY-MM-DD) for an N-day window: today counts
  *  as day 1 — the readMemoryPrecision day-bucket convention. */
-export function windowStartDay(now: Date, windowDays: number): string {
+function windowStartDay(now: Date, windowDays: number): string {
   return new Date(now.getTime() - (windowDays - 1) * DAY_MS).toISOString().slice(0, 10);
 }
 

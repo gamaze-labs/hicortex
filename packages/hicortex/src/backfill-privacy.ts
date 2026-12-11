@@ -316,15 +316,16 @@ function planPathGroups(
 
   const queueRows = db
     .prepare(
-      "SELECT id, workspace_path FROM distill_queue WHERE (privacy IS NULL OR privacy = 'standard') AND workspace_path IS NOT NULL",
+      "SELECT id, workspace_path, workspace_origin FROM distill_queue WHERE (privacy IS NULL OR privacy = 'standard') AND (workspace_path IS NOT NULL OR workspace_origin IS NOT NULL)",
     )
-    .all() as Array<{ id: number; workspace_path: string }>;
+    .all() as Array<{ id: number; workspace_path: string | null; workspace_origin: string | null }>;
   for (const row of queueRows) {
     if (agentClaimedQueue.has(row.id)) continue;
     for (const space of withPaths) {
       let claimed = false;
       for (const pattern of space.paths) {
-        if (matchesConfidentialPath(row.workspace_path, [pattern])) {
+        // #843: a queued linked-worktree row is judged by its translated path AND its original folder.
+        if (matchesConfidentialPath(row.workspace_path, [pattern]) || matchesConfidentialPath(row.workspace_origin, [pattern])) {
           claimFor(space, pattern).queueIds.push(row.id);
           claimed = true;
           break;

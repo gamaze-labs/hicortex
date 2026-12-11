@@ -13,6 +13,11 @@
  *   - No filesystem chatter from multiple separate writes
  *   - Single migration path going forward
  *
+ * #749: several processes write this file (the daemon, the nightly, commands
+ * run by hand), so the ONE write primitive takes a lock around the
+ * read-modify-write and a temporary name of its own per write — see
+ * `withStateLock` and `saveStateChecked`.
+ *
  * Note: ~/.hicortex/config.json is intentionally NOT merged here. Config is
  * user-edited and tracked separately from machine state.
  */
@@ -25,13 +30,171 @@ import {
   unlinkSync,
   renameSync,
   existsSync,
+  readdirSync,
+  statSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { homedir } from "node:os";
+import { randomBytes } from "node:crypto";
 import type { LicenseInfo, ModuleIndex, ResolutionBandStat } from "./types.js";
+import { acquireStateLockSync, StateLockError } from "./state-lock.js";
 
 const HICORTEX_HOME = hicortexHome();
 const STATE_FILE = "state.json";
+
+// ---------------------------------------------------------------------------
+// The writer's lock and its two numbers (#749)
+// ---------------------------------------------------------------------------
+
+/** The state writer's lock: one per state directory, leaf-level — nothing
+ *  takes another lock while holding it (the capture and check-in locks are
+ *  different files and never nest inside it). */
+const STATE_LOCK_FILE = "state.lock";
+
+/**
+ * The stale-by-age limit: 60 seconds. A DEAD holder is recognised by its
+ * process id at once — the age limit only matters when an id was recycled
+ * (the file names a live process that never wrote it) or when a holder is
+ * paused for longer than anyone would wait. A read-modify-write holds the
+ * lock for milliseconds, so 60 s is far above the longest real hold, and
+ * still clears a wedged lock long before the next nightly needs the file.
+ */
+const STATE_LOCK_TTL_MS = 60_000;
+
+/**
+ * The synchronous wait bound: 500 ms in TOTAL. The daemon writes state on
+ * its request paths (the token meter after each synchronous distill), and a
+ * synchronous wait blocks its event loop — every request would wait with
+ * it. A read-modify-write takes milliseconds, so 500 ms is about a hundred
+ * times the longest real hold; past it the write proceeds WITHOUT the lock
+ * (see `withStateLock`) rather than blocking the daemon any longer.
+ */
+const STATE_LOCK_WAIT_MS = 500;
+
+/**
+ * The write-section depths, keyed by the RESOLVED state directory — one
+ * directory reached by two spellings (a relative and an absolute one) is
+ * one write section for its own process (#749 fix round 1). One depth per
+ * outermost write, whether it holds the lock or proceeded without it: a
+ * nested save inside an updater neither waits again nor repeats the line —
+ * the bound and the line belong to the WRITE, not to each save call.
+ */
+const stateWriteDepths = new Map<string, number>();
+
+/**
+ * The sweep age for a crashed writer's temporary file: one hour. A real
+ * write holds the lock for milliseconds and its temporary lives for
+ * microseconds between the write and the rename; one older than an hour
+ * belongs to a writer that died in that gap, and nothing else ever removes
+ * it (one small file per crash, for ever). A writer paused for an hour is
+ * stale anyway — its rename will fail into the existing warn. Swept only
+ * UNDER the lock, so two sweepers never race and the unlocked path (a busy
+ * lock's fallback) removes nothing it cannot vouch for.
+ */
+const STATE_TMP_SWEEP_AGE_MS = 60 * 60 * 1000;
+
+/**
+ * The temporaries THIS module creates: `state.json.tmp-<pid>-<hex>`. The
+ * old shared name `state.json.tmp` deliberately does NOT match — a leftover
+ * of the pre-#749 primitive is never ours to remove.
+ */
+const STATE_TMP_PATTERN = /^state\.json\.tmp-\d+-[0-9a-f]+$/;
+
+/**
+ * Best-effort sweep of crashed writers' temporaries — called only while
+ * HOLDING the state lock. A failure to list, stat or unlink is silent: the
+ * sweep is housekeeping, never a reason to fail a write.
+ */
+function sweepStaleTemporaries(stateDir: string): void {
+  try {
+    const cutoff = Date.now() - STATE_TMP_SWEEP_AGE_MS;
+    for (const name of readdirSync(stateDir)) {
+      if (!STATE_TMP_PATTERN.test(name)) continue;
+      try {
+        if (statSync(join(stateDir, name)).mtimeMs < cutoff) unlinkSync(join(stateDir, name));
+      } catch {
+        /* raced or unreadable — best effort */
+      }
+    }
+  } catch {
+    /* unreadable directory — best effort */
+  }
+}
+
+/**
+ * Run `fn` under the state writer's lock (#749). When the lock cannot be
+ * had within the bounded wait, the write proceeds WITHOUT it and ONE line
+ * says so — today's behaviour, stated rather than assumed: skipping the
+ * write would lose this process's update silently, and the file is written
+ * whole either way (a temporary name owned by the write + rename, below).
+ * Re-entrant within the process: an updater that itself writes state never
+ * waits on its own hold — and never waits again inside a write that
+ * already gave up on the lock.
+ */
+function withStateLock<T>(stateDir: string, fn: () => T): T {
+  const key = resolve(stateDir);
+  const depth = stateWriteDepths.get(key) ?? 0;
+  if (depth > 0) {
+    // Nested save inside an updater: the outermost write owns the wait (or
+    // the bypass) and the line — never one per save call.
+    stateWriteDepths.set(key, depth + 1);
+    try {
+      return fn();
+    } finally {
+      const d = (stateWriteDepths.get(key) ?? 1) - 1;
+      if (d <= 0) stateWriteDepths.delete(key);
+      else stateWriteDepths.set(key, d);
+    }
+  }
+  let release: (() => void) | null;
+  let lockFault: StateLockError | null = null;
+  try {
+    release = acquireStateLockSync(stateDir, {
+      file: STATE_LOCK_FILE,
+      ttlMs: STATE_LOCK_TTL_MS,
+      waitMs: STATE_LOCK_WAIT_MS,
+    });
+  } catch (err) {
+    // #822: the lock file cannot be created (full or read-only disk, ...).
+    // The caller does NOT hold the lock; this write proceeds unguarded as it
+    // does for a busy lock (skipping it would lose the update silently, and
+    // the file write itself fails loudly if the disk really is unwritable),
+    // but the line names the real cause instead of claiming "busy".
+    if (!(err instanceof StateLockError)) throw err;
+    lockFault = err;
+    release = null;
+  }
+  if (!release) {
+    if (lockFault) {
+      // #822: a distinct diagnostic on the ERROR channel — the warn channel's
+      // line-per-failure contracts belong to the write's own callers (the
+      // checked variant prints nothing, the creation record has its own
+      // line), and a lock file that cannot be created usually means the
+      // write cannot land either. Named for what it is: not "busy".
+      console.error(`[hicortex] state.lock unavailable — ${lockFault.message} — writing state.json without the lock`);
+    } else {
+      console.warn(
+        `[hicortex] state.lock busy for over ${STATE_LOCK_WAIT_MS} ms — writing state.json without the lock`,
+      );
+    }
+    // Mark the bypass so the saves inside this write do not each wait out
+    // the bound again — one wait and one line per write, not per save.
+    stateWriteDepths.set(key, 1);
+    try {
+      return fn();
+    } finally {
+      stateWriteDepths.delete(key);
+    }
+  }
+  stateWriteDepths.set(key, 1);
+  try {
+    sweepStaleTemporaries(stateDir); // under the hold — see its comment
+    return fn();
+  } finally {
+    stateWriteDepths.delete(key);
+    release();
+  }
+}
 
 /** Persisted tier information — reflects the last successful validation. */
 export interface PersistedTier {
@@ -162,6 +325,45 @@ export interface HicortexState {
    * has never completed a week.
    */
   qualityGradeWeek?: string;
+  /**
+   * #688 step 4 (PR M) — the recorded licence acceptance. The check-in only
+   * READS it (the writers are a later pull request's): `version` is the one
+   * acceptance string the wire knows, `at` is when the operator accepted —
+   * it proves the acceptance happened and NEVER rides the wire. The check-in
+   * never WRITES state.json at all (its own state is checkin.json), so this
+   * field reaches the wire unchanged by any attempt.
+   */
+  licenseAccepted?: { version: string; at: string };
+  /**
+   * #688 step 4 (PR T, fix round 1, addendum 2) — the HOME CREATION record:
+   * written by the installer, once, when it creates a home (the same
+   * createdHome condition as the acceptance record above). Its PRESENCE —
+   * whatever the value's shape — is the marker that tells an
+   * installer-created home (no transition window: enforced from the start)
+   * from one that existed before. What the owner answered about the licence
+   * plays no part. Reader and writer live in src/home-record.ts.
+   */
+  homeCreated?: { at: string; version: string };
+  /**
+   * #688 step 4 (PR T) — the enforcement TRANSITION record: an installation
+   * that existed before the limits arrive is enforced `effectiveAt` (exactly
+   * `firstStart` plus thirty days) onwards. Written ONCE by the enforcement
+   * module's writer (src/enforcement.ts) at the daemon's boot and the
+   * nightly's start, never overwritten; the creation record above is the
+   * marker that tells an installer-created home (no transition record —
+   * enforced from the start) from a pre-existing one.
+   */
+  enforcement?: { firstStart: string; effectiveAt: string };
+  /**
+   * #758 — the record of the takeover of a relocated database's directory:
+   * its PRESENCE is what tells a migrated installation from one that never
+   * needed it (a later boot never unities the leftover state file again, and
+   * never copies again anything the record already took over), and the
+   * digests are what tell a silent leftover twin from a deliberate later
+   * edit. Written by the daemon's boot through the ONE checked state write
+   * (src/daemon-home.ts, which owns the shape and its meaning).
+   */
+  filesBesideDatabase?: import("./daemon-home.js").FilesBesideDatabaseRecord;
 }
 
 /**
@@ -182,20 +384,65 @@ export function loadState(stateDir: string = HICORTEX_HOME): HicortexState {
 /**
  * Atomically write the state file. Uses write-to-temp + rename so a crash
  * during write cannot leave a half-written state.json on disk.
+ *
+ * THE one write primitive of this file (#688 step 4, PR T, fix round 1):
+ * every exported writer below delegates here. It REPORTS its outcome and
+ * prints nothing — the policy (the warn line) belongs to the caller, so a
+ * caller that needs to know whether its write landed (the enforcement
+ * transition record) can know, while `saveState`/`updateState` keep exactly
+ * the behaviour they always had. The best-effort temp cleanup on a failed
+ * rename is the repo's other writers' discipline (no half-written leftover
+ * masquerading as state).
+ *
+ * #749: the write runs under the writer's lock (`withStateLock`), and the
+ * temporary name is owned by THIS write — the process id and a random
+ * suffix, as the lease and check-in stores already do. Never one name
+ * shared by every writer: with a shared name, a concurrent writer's rename
+ * could publish this write's partial output, and a crashed writer's
+ * leftover would be renamed into place by the next writer.
+ */
+function saveStateChecked(state: HicortexState, stateDir: string = HICORTEX_HOME): { saved: boolean; error?: unknown } {
+  return withStateLock(stateDir, () => {
+    const tmp = join(
+      stateDir,
+      `${STATE_FILE}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`,
+    );
+    try {
+      mkdirSync(stateDir, { recursive: true });
+      const path = join(stateDir, STATE_FILE);
+      writeFileSync(tmp, JSON.stringify(state, null, 2));
+      renameSync(tmp, path);
+      return { saved: true };
+    } catch (err) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* already gone */
+      }
+      return { saved: false, error: err };
+    }
+  });
+}
+
+/**
+ * Atomically write the state file; warn (unchanged wording, unchanged
+ * behaviour) when the write fails. The write itself runs under the writer's
+ * lock (#749).
  */
 export function saveState(
   state: HicortexState,
   stateDir: string = HICORTEX_HOME,
 ): void {
-  try {
-    mkdirSync(stateDir, { recursive: true });
-    const path = join(stateDir, STATE_FILE);
-    const tmp = `${path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(state, null, 2));
-    renameSync(tmp, path);
-  } catch (err) {
+  const result = saveStateChecked(state, stateDir);
+  if (!result.saved) {
+    // Warn-and-continue is kept on purpose (#749, criterion 4): callers of
+    // this shape (the nightly's watermark, the cursors) treat state as a
+    // best-effort accompaniment of work that already succeeded — a failed
+    // state write must not fail the surrounding operation, and the next run
+    // re-derives what it can. Callers that need the answer use
+    // `updateStateChecked`, which reports it.
     console.warn(
-      `[hicortex] Failed to save state: ${err instanceof Error ? err.message : String(err)}`,
+      `[hicortex] Failed to save state: ${result.error instanceof Error ? result.error.message : String(result.error)}`,
     );
   }
 }
@@ -203,16 +450,47 @@ export function saveState(
 /**
  * Read-modify-write helper. The updater receives the current state and
  * returns the next state (or void if it mutates in place).
+ *
+ * #749: the READ moves inside the writer's lock — lock → read → update →
+ * write → release — so two processes writing different fields at the same
+ * time end with both fields present (before, each read the same content and
+ * the last rename won, silently dropping the other's fields). The save
+ * inside the hold is re-entrant: it never waits on this process's own hold.
  */
 export function updateState(
   updater: (state: HicortexState) => HicortexState | void,
   stateDir: string = HICORTEX_HOME,
 ): HicortexState {
-  const current = loadState(stateDir);
-  const result = updater(current);
-  const next = result ?? current;
-  saveState(next, stateDir);
-  return next;
+  return withStateLock(stateDir, () => {
+    const current = loadState(stateDir);
+    const result = updater(current);
+    const next = result ?? current;
+    saveState(next, stateDir);
+    return next;
+  });
+}
+
+/**
+ * The reporting variant of `updateState` (#688 step 4, PR T, fix round 1):
+ * the same read-modify-write through the same primitive, answering whether
+ * the save LANDED — `{ state, saved }`, with `error` beside it when it did
+ * not — and printing nothing (the caller owns the failure line). For every
+ * other caller `updateState`/`saveState` behave exactly as before. Like
+ * `updateState`, the whole read-modify-write runs under the writer's lock
+ * (#749) — and a caller that must not lose its write reads `saved`/`error`
+ * here rather than relying on a warn line.
+ */
+export function updateStateChecked(
+  updater: (state: HicortexState) => HicortexState | void,
+  stateDir: string = HICORTEX_HOME,
+): { state: HicortexState; saved: boolean; error?: unknown } {
+  return withStateLock(stateDir, () => {
+    const current = loadState(stateDir);
+    const result = updater(current);
+    const next = result ?? current;
+    const save = saveStateChecked(next, stateDir);
+    return { state: next, saved: save.saved, ...(save.error !== undefined ? { error: save.error } : {}) };
+  });
 }
 
 // ---------------------------------------------------------------------------

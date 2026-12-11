@@ -20,10 +20,12 @@
  * 3. capture scheduled (enabled AND active, not merely a unit file) · 4. the
  * store readable · 5. which harnesses are connected and how.
  *
- * Doctor never repairs, never changes config, never restarts anything. (Like
- * `status`, opening the store applies pending migrations.) The output names
- * the exact command that fixes each failure it finds, and never carries the
- * auth token or an API key.
+ * Doctor never repairs, never changes config, never restarts anything — with
+ * ONE deliberate exception (#758): `--keep-files beside-database|home`
+ * resolves a files-beside-the-database conflict by hand, the only repair the
+ * checks name. (Like `status`, opening the store applies pending migrations.)
+ * The output names the exact command that fixes each failure it finds, and
+ * never carries the auth token or an API key.
  *
  * Structure: {@link collectChecks} is pure over injected {@link DoctorDeps}
  * (the server fetch, the model probe, the supervisor query, the platform, the
@@ -45,7 +47,17 @@ import { statusAgentLine } from "./status.js";
 import { collectInstallFacts, defaultHarnesses, withLogOnStderr, writeJson } from "./init.js";
 import { LOOPBACK_SERVER_URL } from "./server-defaults.js";
 import { findClaudeBinary, LlmClient, resolveSavedLlmConfig, type LlmConfig } from "./llm.js";
+import {
+  stayOn029PointerSentence,
+  stayOn029PointerSuppressed,
+  stayOn029StayedFact,
+} from "./stay-on-029-notice.js";
 import { HARNESS_IDS, OPENCLAW_INSTALL_COMMAND, describeModel, modelLabel, type HarnessId } from "./install-questions.js";
+import { gatherLicenseStatus, type LicenseBlock } from "./license-status.js";
+import { longDate, FREE_ROW_APPLIES } from "./date-words.js";
+import { dirname, join as pathJoin } from "node:path";
+import { loadState } from "./state.js";
+import { createDaemonHomeIo, decideDaemonHome, checkFilesBesideDatabase, keepFiles, daemonHomeReportLines, resolveDaemonHomeRoots } from "./daemon-home.js";
 
 // ---------------------------------------------------------------------------
 // The checks, as data
@@ -65,6 +77,12 @@ export interface Check {
   required: boolean;
   /** The command or action that fixes a fail/warn. Absent on ok/skip. */
   fix?: string;
+  /**
+   * #688 step 4 (PR P): an advisory warn — displayed with the warn mark but
+   * NEVER counted by the verdict (a licence state is not a broken install;
+   * the licence checks say what applies, they do not degrade the exit code).
+   */
+  advisory?: boolean;
 }
 
 export interface DoctorDeps {
@@ -84,6 +102,13 @@ export interface DoctorDeps {
   execSync: (command: string) => string;
   /** claude-cli's binary lookup — injectable exactly as in resolveSavedLlmConfig. */
   findClaudeBinary: () => string | null;
+  /**
+   * #688 step 4 (PR P): the ONE licence read model. Optional so older
+   * callers (tests) keep working; the fallback gathers from the real home
+   * with no database handle (doctor prints no counts — the limits' state
+   * and the lease's dates are all its checks read).
+   */
+  readLicense?: () => LicenseBlock | null;
 }
 
 const RERUN_INIT = "re-run init: npx @gamaze/hicortex init";
@@ -93,11 +118,16 @@ const ok = (id: string, detail: string, label = id): Check => ({ id, status: "ok
 const skip = (id: string, detail: string, label = id): Check => ({ id, status: "skip", label, detail, required: false });
 const warn = (id: string, detail: string, fix: string, label = id): Check => ({ id, status: "warn", label, detail, required: false, fix });
 const fail = (id: string, detail: string, fix: string, label = id): Check => ({ id, status: "fail", label, detail, required: true, fix });
+/** An advisory warn: the mark, never the verdict (#688 step 4, PR P). */
+const advise = (id: string, detail: string, fix: string, label = id): Check => ({ id, status: "warn", label, detail, required: false, fix, advisory: true });
 
-/** 0 healthy · 1 a required check failed · 2 a warning and nothing required broken. */
+/** 0 healthy · 1 a required check failed · 2 a warning and nothing required broken.
+ *  Advisory warns do not count (#688 step 4, PR P): a licence state is not a
+ *  broken install — the licence checks say what applies, they never degrade
+ *  the exit code. */
 export function verdict(checks: Check[]): ExitCode {
   if (checks.some((c) => c.status === "fail" && c.required)) return 1;
-  if (checks.some((c) => c.status === "warn")) return 2;
+  if (checks.some((c) => c.status === "warn" && c.advisory !== true)) return 2;
   return 0;
 }
 
@@ -134,6 +164,19 @@ function str(v: unknown): string | undefined {
 }
 
 const stripSlashes = (url: string): string => url.replace(/\/+$/, "");
+
+/** #752 addition A: the ORIGIN of the probe's final address — scheme, host
+ *  and port ONLY, never a path, never a query, never a Location value (the
+ *  final address is the fetch implementation's own record of where the
+ *  FOLLOWED probe landed). Null when it is not a parseable http(s) address. */
+function safeOrigin(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.origin : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * What the checks run against. The server URL: `config.serverUrl`, then
@@ -176,6 +219,24 @@ async function serverCheck(deps: DoctorDeps, ctx: DoctorContext): Promise<Check>
     if (resp.ok) {
       const data = (await resp.json()) as { llm?: unknown };
       const llm = typeof data.llm === "string" ? data.llm : "";
+      // #752 addition A: this PROBE follows redirects (a health call may —
+      // an http→https proxy is a normal deployment), so it is the one place
+      // that can SEE the final address. When the configured address
+      // redirects, every other client of the package refuses (#752) — say
+      // so, with the final ORIGIN only (scheme, host, port; never a path,
+      // never a query, never a Location value), on the user's terminal only.
+      // Origin against ORIGIN: the configured address may carry a path
+      // prefix — supported for the requests — and an unchanged scheme, host
+      // and port is not a redirect.
+      const finalOrigin = safeOrigin(resp.url);
+      const configuredOrigin = safeOrigin(url);
+      if (finalOrigin !== null && configuredOrigin !== null && finalOrigin !== configuredOrigin) {
+        return warn(
+          "server",
+          `${url} redirects to ${finalOrigin}`,
+          `your server address redirects; use ${finalOrigin} — until then the session-start lessons and identity, recall and capture are refused`,
+        );
+      }
       return ok("server", `${url} — running${llm ? ` (${llm})` : ""}`);
     }
     if (resp.status === 401) {
@@ -483,7 +544,129 @@ function harnessChecks(deps: DoctorDeps, ctx: DoctorContext): Check[] {
 // collectChecks / runDoctor
 // ---------------------------------------------------------------------------
 
+/**
+ * The licence checks (#688 step 4, PR P) — pure on the ONE read model's
+ * object. All ADVISORY warns: displayed, never counted by the verdict (a
+ * licence state is not a broken install). While the limits are OFF no check
+ * warns about a licence at all (a warning about a limit that is not enforced
+ * is a false alarm) and nothing is said that implies "off" or "unlimited" —
+ * the facts only. A CLIENT home gets one informational line (the licence
+ * lives on the server — never a "no key" claim about the client machine); a
+ * HOSTED home one line (the licence comes with its plan — no wording that
+ * implies the self-hosted editions).
+ */
+export function licenseChecks(block: LicenseBlock, now: Date = new Date()): Check[] {
+  if (block.client || block.hosted) {
+    return [skip("license", block.lines[0] ?? "", "license")];
+  }
+  // Fix round 1, item 4: no dead fallback sentence — the read model owns the
+  // wording; a block with no line has no licence-key detail.
+  const licenceLine = block.lines[0] ?? "";
+  const limitsState = block.enforcement.state;
+  const checks: Check[] = [];
+
+  // license-key: ok with the licence's line; warns only in the Active state.
+  if (limitsState !== "active") {
+    checks.push(ok("license-key", licenceLine));
+  } else if (block.state === "revoked") {
+    checks.push(advise("license-key", "This key was revoked — enter another key.", "enter a key: npx @gamaze/hicortex license key <key>"));
+  } else if (block.state === "expired") {
+    checks.push(advise("license-key", `The stored license has ended — ${FREE_ROW_APPLIES} now.`, "enter a key: npx @gamaze/hicortex license key <key>"));
+  } else if (block.state === "unverified") {
+    checks.push(advise("license-key", `The stored license does not verify (${block.refusal ?? "unverified"}) — ${FREE_ROW_APPLIES} until the next check-in.`, "the next check-in re-verifies; enter a key if it persists: npx @gamaze/hicortex license key <key>"));
+  } else if (block.state === "trial" && block.daysRemaining !== null && block.daysRemaining <= 7) {
+    const after = block.afterEdition ?? "registered";
+    // Fix round 1, item 6: the long date — the same formatter as every other
+    // line (it printed 2027-01-01 while the rest said 1 January 2027).
+    const date = block.expiresAt !== null ? longDate(block.expiresAt) : "(no end date)";
+    checks.push(advise("license-key", `The free trial ends in ${block.daysRemaining} day${block.daysRemaining === 1 ? "" : "s"} — it drops to ${after} on ${date}.`, "enter a key to keep the current edition: npx @gamaze/hicortex license key <key>"));
+  } else if (block.state === "none") {
+    checks.push(advise("license-key", `Community limits: the default space only.`, "register a free key: npx @gamaze/hicortex license key <key>"));
+  } else {
+    checks.push(ok("license-key", licenceLine));
+  }
+
+  // enforcement-grace: ok with the date during the grace; ABSENT in the
+  // other two states.
+  if (limitsState === "grace") {
+    checks.push(ok("enforcement-grace", block.lines.find((l) => l.startsWith("Space limits start on")) ?? licenceLine));
+  }
+
+  // license-clock: the system clock behind the lease store's high-water —
+  // lease checks are judged against the recorded time, not this clock. A
+  // fact in every state of the limits, but while they are not ACTIVE (off, or
+  // the window before they start) no licence check warns (the blanket rule):
+  // ok with the plain line instead.
+  const highWater = block.lastVerifiedAt;
+  if (highWater !== null && now.getTime() < Date.parse(highWater)) {
+    const detail = `the system clock is behind the last verified lease time (${highWater}) — lease checks are being judged against the recorded high-water, not this clock`;
+    checks.push(limitsState !== "active" ? ok("license-clock", "the clock is behind the last verified lease time (recorded high-water in use)") : advise("license-clock", detail, "check the system clock (timedatectl / System Settings → Date & Time)"));
+  } else {
+    checks.push(ok("license-clock", highWater === null ? "no verified lease time recorded" : "the clock is past the last verified lease time"));
+  }
+
+  // license-checkin: a key present whose last successful check-in is older
+  // than three days. Same rule: ok, never a warn, unless the limits are
+  // active.
+  const threeDaysMs = 3 * 24 * 3_600_000;
+  const stale = block.checkin.lastOkAt !== null && now.getTime() - Date.parse(block.checkin.lastOkAt) > threeDaysMs;
+  if (block.keyPresent && stale) {
+    const until = block.expiresAt !== null ? block.expiresAt : "its end";
+    const detail = `the key has not checked in since ${block.checkin.lastOkAt} — the lease keeps working until ${until}; check the network or run \`hicortex license check-in\``;
+    checks.push(limitsState !== "active" ? ok("license-checkin", "the key has not checked in recently (the lease stands)") : advise("license-checkin", detail, "check the network, or run: npx @gamaze/hicortex license check-in"));
+  } else {
+    checks.push(ok("license-checkin", block.keyPresent ? (block.checkin.lastOkAt !== null ? `checked in ${block.checkin.lastOkAt}` : "key present, no check-in recorded yet") : "no key configured — nothing checks in"));
+  }
+  return checks;
+}
+
 /** Every check, in print order. Pure over `deps` — nothing here reaches the machine the deps do not name. */
+/** The fix command the checks name — both allowed choices, never a value. */
+const KEEP_FILES_FIX = "hicortex doctor --keep-files beside-database   (or: --keep-files home)";
+
+/** #758 — "files beside the database", from the same decision the daemon's
+ *  boot takes. Silent when the database's directory is the configuration
+ *  home. The after-migration arm runs ACT-LESS: the doctor reports, the
+ *  daemon's next boot copies. */
+export function filesBesideDatabaseChecks(deps: DoctorDeps): Check[] {
+  // #758 fix round 5: the two roots resolved ONCE, exactly as the daemon's
+  // boot resolves them — no environment spelling reaches an arm.
+  const roots = resolveDaemonHomeRoots(createDaemonHomeIo(deps.hicortexHome), deps.hicortexHome, dirname(str(deps.env.HICORTEX_DB_PATH) ?? pathJoin(deps.hicortexHome, "hicortex.db")));
+  const home = roots.home;
+  const dbDir = roots.dbDir;
+  if (dbDir === home) return [];
+  const io = createDaemonHomeIo(home);
+  const record = loadState(home).filesBesideDatabase;
+  const decision = decideDaemonHome({ home, dbDir, record, io });
+  if (decision.outcome === "conflict") {
+    const files = decision.files
+      .map((f) => {
+        const keys = f.configUnparseable
+          ? " (at least one config.json is not JSON)"
+          : f.differingConfigKeys && f.differingConfigKeys.length > 0
+            ? ` (config.json differs in: ${f.differingConfigKeys.join(", ")})`
+            : "";
+        return `${f.rel}: ${f.dbPath} ≠ ${f.homePath}${keys}`;
+      })
+      .join("; ");
+    return [warn("files-beside-database", files, KEEP_FILES_FIX, "files beside the database")];
+  }
+  if (record) {
+    const report = checkFilesBesideDatabase({ home, dbDir, record, io, act: false });
+    if (report.findings.length > 0) {
+      return [
+        warn(
+          "files-beside-database",
+          report.findings.map((f) => `${f.rel} (${f.dbPath})`).join("; "),
+          KEEP_FILES_FIX,
+          "files beside the database",
+        ),
+      ];
+    }
+  }
+  return [];
+}
+
 export async function collectChecks(deps: DoctorDeps): Promise<Check[]> {
   const read = readContext(deps);
   const configPath = join(deps.hicortexHome, "config.json");
@@ -499,6 +682,19 @@ export async function collectChecks(deps: DoctorDeps): Promise<Check[]> {
     storeCheck(deps, ctx),
     ok("agent-id", statusAgentLine(ctx.config), "agent id"),
     ...harnessChecks(deps, ctx),
+    // #688 step 4 (PR P): the licence checks, from the ONE read model —
+    // advisory, never touching the verdict.
+    ...licenseChecks((deps.readLicense?.() ?? gatherLicenseStatus({ db: () => null }))),
+    // #758: files beside the database — silent when the database's directory
+    // is the home. Read-only by construction (the doctor repairs nothing):
+    // a conflict, a changed or unknown leftover, a leftover state file.
+    ...filesBesideDatabaseChecks(deps),
+    // #799: the pointer to the way back — an information row, never a
+    // failure and never a warning that degrades the verdict; the fact once
+    // the install stays on 0.29.
+    stayOn029PointerSuppressed(ctx.config)
+      ? skip("stay-on-029", stayOn029StayedFact())
+      : skip("stay-on-029", stayOn029PointerSentence()),
   ];
 }
 
@@ -521,6 +717,35 @@ export async function doctorDeps(): Promise<DoctorDeps> {
     execSync: (command) => nodeExecSync(command, { encoding: "utf-8", stdio: "pipe" }),
     findClaudeBinary,
   };
+}
+
+/**
+ * `hicortex doctor --keep-files beside-database|home` (#758): the ONE repair
+ * the doctor names. For every configuration and identity file that exists in
+ * both places with different bytes, the chosen side's bytes replace the
+ * other's — the overwritten file kept first as `<name>.bak-<date>` beside
+ * itself, each replacement one atomic write, the record's digests updated
+ * where a record exists; nothing is deleted and nothing is asked. Prints
+ * what it did and says the daemon takes the new layout at its next start.
+ * An unknown value is refused with the two allowed ones.
+ */
+export async function runDoctorKeepFiles(choice: string): Promise<number> {
+  const allowed: Array<"beside-database" | "home"> = ["beside-database", "home"];
+  if (!allowed.includes(choice as (typeof allowed)[number])) {
+    console.error(`[hicortex] Unknown --keep-files value '${choice}' — allowed: ${allowed.join(" | ")}`);
+    return 1;
+  }
+  // #758 fix round 5: the roots resolved once, as everywhere else.
+  const roots = resolveDaemonHomeRoots(createDaemonHomeIo(hicortexHome()), hicortexHome(), dirname(process.env.HICORTEX_DB_PATH ?? join(hicortexHome(), "hicortex.db")));
+  const home = roots.home;
+  const io = createDaemonHomeIo(home);
+  const record = loadState(home).filesBesideDatabase;
+  const report = keepFiles({ home, dbDir: roots.dbDir, choice: choice as (typeof allowed)[number], record, io });
+  for (const line of daemonHomeReportLines(report)) console.log(line);
+  // A file whose receiving path runs through a symbolic link was NOT
+  // replaced: the report says so, and the exit code is non-zero (nothing
+  // was written outside either directory, and the conflict stands).
+  return (report.refused ?? []).length > 0 ? 1 : 0;
 }
 
 /** `hicortex doctor` — resolves with the exit code; cli.ts sets process.exitCode so piped stdout flushes. */

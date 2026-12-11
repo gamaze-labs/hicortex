@@ -39,12 +39,14 @@
  * canonical nightly-from-logs, same as CC JSONL and Hermes state.db.
  */
 
+import { resolveMainWorkspace } from "./workspace-root.js";
 import { hicortexHome as resolveHicortexHome } from "./paths.js";
 import { initFeatures, lessonsLimit } from "./features.js";
 import { getLessonSelector } from "./extensions.js";
 import { loadState } from "./state.js";
 import { sanitizeAgentId } from "./identity-store.js";
 import { gateAndRenderIdentity, type IdentityResponse } from "./learnings-identity.js";
+import { fetchNoRedirect, RedirectedError } from "./request.js";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
@@ -192,6 +194,39 @@ const lessonsInjected = makeBoundedSessionTracker(SESSION_TRACKER_CAP);
  * dropped the notice, so one re-inject after the rebuild is wanted, not lost.
  */
 const identityBannerShown = makeBoundedSessionTracker(SESSION_TRACKER_CAP);
+/** #752's addendum: the sessions that already heard the redirect refusal —
+ *  the same per-session guard discipline as the injection trackers above. */
+const redirectReported = makeBoundedSessionTracker(SESSION_TRACKER_CAP);
+/** The session the standing-blocks fetches below belong to (set by the hook
+ *  around its identity/lessons fetches; undefined on the tools' calls, which
+ *  answer their own error surface instead). */
+let redirectScopeKey: string | undefined;
+
+/** #752's addendum: a refused redirect is the one fail-soft failure the user
+ *  must hear about — an address that quietly redirects would otherwise
+ *  silently cost the session its lessons and identity. STDERR (stdout can be
+ *  taken into the model's context by the harness), the reason and the STATUS
+ *  only: never the Location value, never the final address. Once per session
+ *  (twice when the session has no id — once per process, the same degradation
+ *  the injection trackers make). Outside the session-start scope — a tool
+ *  call — the line says that, once per process. Any other failure stays
+ *  silent, as it was. */
+function noteSessionRedirect(err: unknown): void {
+  if (!(err instanceof RedirectedError)) return;
+  const key = redirectScopeKey ?? "__process";
+  if (redirectReported.has(key)) return;
+  redirectReported.add(key);
+  // What was refused, in the caller's own terms. Inside the session-start
+  // scope the fetches ARE lessons and identity. The tools share their GET
+  // and POST helpers, so a TOOL call refused outside that scope reaches this
+  // line too — for it, only a call was refused, and the line says no more.
+  const what = redirectScopeKey === undefined
+    ? "a call to the server was refused"
+    : "lessons and identity were not loaded";
+  process.stderr.write(
+    `[hicortex] ${what}: the server address answered with a redirect (status ${err.status}).\n`,
+  );
+}
 const identityNoteShown = makeBoundedSessionTracker(SESSION_TRACKER_CAP);
 /** In-flight {reset:true} POSTs by session key (#316). A compaction hook fires
  *  a reset fire-and-forget (F9 — no latency on compaction); the NEXT recall
@@ -246,6 +281,48 @@ function recallIndexLatched(): boolean {
   return recallIndexRetryAtMs !== 0 && Date.now() < recallIndexRetryAtMs;
 }
 
+/** Who is asking, as the server's excluded list needs it: the sanitized agent
+ *  id and, where the gateway passes it, the agent's workspace folder. */
+interface OcCaller {
+  agent: string | null;
+  /** The workspace sent: a linked git worktree's translated main-worktree path (#843), else the folder itself. */
+  workspace?: string;
+  /** The original folder, when `workspace` is a translated path — the server judges either. */
+  origin?: string;
+}
+
+/**
+ * The workspace folder to send, or undefined. Only a folder the gateway really
+ * named for THIS agent counts: an empty value, and the generic shared
+ * `<ocHome>/workspace` folder the gateway falls back to when an agent has none
+ * of its own (its basename would stand for every such agent, so an agent
+ * literally named `workspace` would exclude them all), are not sent. Only that
+ * exact path is dropped; any other folder, whatever its name, is sent.
+ */
+function realWorkspace(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || raw.trim() === "") return undefined;
+  const trim = (p: string): string => p.replace(/[\\/]+$/, "");
+  return trim(raw) === trim(join(ocHomeDir(), "workspace")) ? undefined : raw;
+}
+
+/** The caller for an agent and the folder the gateway named (#843: a linked worktree is sent as its translated main-worktree path, the original beside it). */
+function ocCallerFor(agent: string | null, rawWorkspace: unknown): OcCaller {
+  const raw = realWorkspace(rawWorkspace);
+  if (raw === undefined) return { agent };
+  const main = resolveMainWorkspace(raw);
+  return main === raw ? { agent, workspace: raw } : { agent, workspace: main, origin: raw };
+}
+
+/** The caller as a query string ("" when it names nothing). */
+function callerQuery(caller?: OcCaller): string {
+  const p = new URLSearchParams();
+  if (caller?.agent) p.set("agent", caller.agent);
+  if (caller?.workspace) p.set("workspace_path", caller.workspace);
+  if (caller?.origin) p.set("workspace_origin", caller.origin);
+  const q = p.toString();
+  return q ? `?${q}` : "";
+}
+
 /** Recall limit for the legacy /search fallback (#316): config `recallLimit`
  *  (a POSITIVE INTEGER, default 8). Validated at the boundary like
  *  readPositiveConfig, but integer-strict (#316 CR 8b): readPositiveConfig +
@@ -282,13 +359,16 @@ async function serverGet<T>(
   timeoutMs: number,
 ): Promise<{ data: T | null; status: number | null }> {
   try {
-    const resp = await fetch(`${serverUrl}${path}`, {
+    // #752: a data GET — a followed redirect would hand the tool a
+    // stranger's answer as the server's. Refused.
+    const resp = await fetchNoRedirect(`${serverUrl}${path}`, {
       headers: authHeaders(),
       signal: AbortSignal.timeout(timeoutMs),
-    });
+    }, { base: serverUrl });
     if (!resp.ok) return { data: null, status: resp.status };
     return { data: await resp.json() as T, status: resp.status };
-  } catch {
+  } catch (err) {
+    noteSessionRedirect(err);
     return { data: null, status: null };
   }
 }
@@ -316,16 +396,18 @@ async function serverPost<T>(
   timeoutMs: number,
 ): Promise<{ ok: boolean; status: number; data: T | null }> {
   try {
-    const resp = await fetch(`${serverUrl}${path}`, {
+    // #752: tool arguments ride the body — a redirect is refused.
+    const resp = await fetchNoRedirect(`${serverUrl}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
-    });
+    }, { base: serverUrl });
     let data: T | null = null;
     try { data = await resp.json() as T; } catch { /* non-JSON body */ }
     return { ok: resp.ok, status: resp.status, data };
   } catch (err) {
+    noteSessionRedirect(err);
     return { ok: false, status: 0, data: null };
   }
 }
@@ -370,8 +452,13 @@ interface OcIdentityResult {
  * fetch itself failed (serverGet null data) — gating to null stays `failed:
  * false` (the guard fired, or the harness is not in `clients`).
  */
-async function fetchOcIdentity(agentId: string | null): Promise<OcIdentityResult> {
-  const path = agentId ? `/identity?agent=${encodeURIComponent(agentId)}` : "/identity";
+async function fetchOcIdentity(agentId: string | null, workspace?: string, origin?: string): Promise<OcIdentityResult> {
+  const extra = `${workspace ? `workspace_path=${encodeURIComponent(workspace)}` : ""}${origin ? `&workspace_origin=${encodeURIComponent(origin)}` : ""}`;
+  const path = agentId
+    ? `/identity?agent=${encodeURIComponent(agentId)}${extra ? `&${extra}` : ""}`
+    : extra
+      ? `/identity?${extra}`
+      : "/identity";
   const { data, status } = await serverGet<IdentityResponse>(path, IDENTITY_TIMEOUT_MS);
   if (!data) return { block: null, failed: true, status };
   return {
@@ -474,8 +561,8 @@ const MEMORY_PROVENANCE =
  * `failed: false` with a null block. Preserves the pre-0.13 lesson output;
  * the caller prepends the `## Identity` block and adds separators.
  */
-async function buildLessonsBlock(project?: string): Promise<OcLessonsResult> {
-  const { data } = await serverGet<LessonsApiResponse>("/lessons", LESSONS_TIMEOUT_MS);
+async function buildLessonsBlock(project?: string, caller?: OcCaller): Promise<OcLessonsResult> {
+  const { data } = await serverGet<LessonsApiResponse>(`/lessons${callerQuery(caller)}`, LESSONS_TIMEOUT_MS);
   if (!data) return { block: null, failed: true };
   if (!data.lessons || data.lessons.length === 0) return { block: null, failed: false };
 
@@ -542,9 +629,12 @@ function latchRecallIndex(): void {
  * No per-session dedup exists on this path (same as Hermes's legacy
  * prefetch); a latched plugin re-probes /recall-index when the TTL expires.
  */
-async function legacySearchRecallBlock(prompt: string, project?: string): Promise<string | null> {
+async function legacySearchRecallBlock(prompt: string, project?: string, caller?: OcCaller): Promise<string | null> {
   const limit = recallLimit(pluginConfig);
   const params = new URLSearchParams({ query: prompt, limit: String(limit) });
+  if (caller?.agent) params.set("agent", caller.agent);
+  if (caller?.workspace) params.set("workspace_path", caller.workspace);
+  if (caller?.origin) params.set("workspace_origin", caller.origin);
   const effectiveProject = project ?? defaultProject;
   if (effectiveProject) params.set("project", effectiveProject);
   const { data, status } = await serverGet<{ results?: MemorySearchResult[] }>(
@@ -609,6 +699,7 @@ async function fetchRecallIndexBlock(
   prompt: string | undefined,
   project?: string,
   resetKey?: string,
+  caller?: OcCaller,
 ): Promise<string | null> {
   if (!sessionId || !prompt) {
     // Verified against the installed OpenClaw gateway dist (auth-profiles
@@ -626,7 +717,7 @@ async function fetchRecallIndexBlock(
     }
     return null;
   }
-  if (recallIndexLatched()) return legacySearchRecallBlock(prompt, project);
+  if (recallIndexLatched()) return legacySearchRecallBlock(prompt, project, caller);
   // #316 ordering: a pending {reset:true} for THIS session (session-start or
   // compaction) registered BEFORE this fetch must complete first — a reset
   // landing after the fetch would wipe the shown-set/turn state the fetch
@@ -639,14 +730,19 @@ async function fetchRecallIndexBlock(
   await pendingResets.get(resetKey ?? sessionId);
   // The awaited reset may itself have 404-latched (that is often how the
   // latch is first discovered) — skip the doomed probe and go to fallback.
-  if (recallIndexLatched()) return legacySearchRecallBlock(prompt, project);
+  if (recallIndexLatched()) return legacySearchRecallBlock(prompt, project, caller);
   // #203 scope: send the gateway-supplied project so retrieval can apply a soft
   // project-affinity boost (no hard filter — "no hard filters in brains").
   // Absent ⇒ defaultProject (if configured) ⇒ else no scope sent.
-  const body: { session_id: string; prompt: string; project?: string } = {
+  const body: { session_id: string; prompt: string; project?: string; agent?: string; workspace_path?: string; workspace_origin?: string } = {
     session_id: sessionId,
     prompt,
   };
+  // The caller's identity, so the server can tell an excluded folder or agent
+  // (nothing is recalled for it). Absent fields are simply not sent.
+  if (caller?.agent) body.agent = caller.agent;
+  if (caller?.workspace) body.workspace_path = caller.workspace;
+  if (caller?.origin) body.workspace_origin = caller.origin;
   const effectiveProject = project ?? defaultProject;
   if (effectiveProject) body.project = effectiveProject;
   const { ok, status, data } = await serverPost<{ block?: string | null }>(
@@ -656,7 +752,7 @@ async function fetchRecallIndexBlock(
   );
   if (status === 404) {
     latchRecallIndex();
-    return legacySearchRecallBlock(prompt, project);
+    return legacySearchRecallBlock(prompt, project, caller);
   }
   if (!ok) {
     // Warn once per distinct status; network errors (status 0) stay silent —
@@ -1024,7 +1120,7 @@ export default {
       "before_agent_start",
       async (
         event: { prompt?: string },
-        ctx?: { agentId?: string; project?: string; sessionId?: string },
+        ctx?: { agentId?: string; project?: string; sessionId?: string; workspaceDir?: string },
       ) => {
         // Outer guard: the hook must NEVER throw (a rejection could block the
         // agent). `ctx` itself can be nullish on some gateway variants, and the
@@ -1037,6 +1133,9 @@ export default {
           const agentId = sanitizeAgentId(ctx?.agentId ?? "");
           const sessionId = ctx?.sessionId || undefined;
           const prompt = event?.prompt;
+          // Who is asking, for the server's excluded list: the sanitized agent
+          // id and, where the gateway passes it, the agent's workspace folder.
+          const caller: OcCaller = ocCallerFor(agentId, ctx?.workspaceDir);
           // Composite tracker/reset key (#316 CR finding 7): agentId + sessionId.
           const sKey = sessionId !== undefined ? sessionKey(agentId, sessionId) : undefined;
 
@@ -1064,15 +1163,25 @@ export default {
           // (pre-#316 shape) rather than never.
           const skipIdentity = sKey !== undefined && identityInjected.has(sKey);
           const skipLessons = sKey !== undefined && lessonsInjected.has(sKey);
-          const [identity, lessons, recallBlock] = await Promise.all([
-            skipIdentity
-              ? Promise.resolve(null)
-              : fetchOcIdentity(agentId).catch((): OcIdentityResult => ({ block: null, failed: true, status: null })),
-            skipLessons
-              ? Promise.resolve(null)
-              : buildLessonsBlock(ctx?.project).catch((): OcLessonsResult => ({ block: null, failed: true })),
-            fetchRecallIndexBlock(sessionId, prompt, ctx?.project, sKey).catch(() => null),
-          ]);
+          // #752's addendum: scope any redirect refusal these fetches hit to
+          // THIS session, so the stderr line fires once per session.
+          redirectScopeKey = sKey;
+          let identity: OcIdentityResult | null;
+          let lessons: OcLessonsResult | null;
+          let recallBlock: string | null;
+          try {
+            [identity, lessons, recallBlock] = await Promise.all([
+              skipIdentity
+                ? Promise.resolve(null)
+                : fetchOcIdentity(agentId, caller.workspace, caller.origin).catch((): OcIdentityResult => ({ block: null, failed: true, status: null })),
+              skipLessons
+                ? Promise.resolve(null)
+                : buildLessonsBlock(ctx?.project, caller).catch((): OcLessonsResult => ({ block: null, failed: true })),
+              fetchRecallIndexBlock(sessionId, prompt, ctx?.project, sKey, caller).catch(() => null),
+            ]);
+          } finally {
+            redirectScopeKey = undefined;
+          }
 
           // Memoize each block ONLY on its own success (#313 + #316): a
           // FAILED identity fetch (banner / version-skew note) must retry next

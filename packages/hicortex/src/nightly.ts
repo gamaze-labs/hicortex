@@ -12,8 +12,10 @@
  */
 
 import { hicortexHome } from "./paths.js";
+import { ensureEnforcementRecord } from "./enforcement.js";
+import { fetchNoRedirect } from "./request.js";
 import { readFileSync, statSync, copyFileSync, truncateSync } from "node:fs";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { homedir, hostname } from "node:os";
 import type Database from "better-sqlite3";
 
@@ -29,7 +31,7 @@ import { resolveSpaces, knownSpaceIds, unknownStoredSpaceIds, archivedSpaceIds }
 import { embed } from "./embedder.js";
 import * as storage from "./storage.js";
 import { runConsolidation, resolveNightlyLlmCallBudget, resolveMemorySoftCap, stageMemoryCapEviction, shouldThrottleTokens, isStaleTokenPeriod, warnUnmeteredTokensRun } from "./consolidate.js";
-import { parseConfigDomains } from "./domain-classify.js";
+import { parseConfigDomains, warnLegacyProjectGroupingMode } from "./domain-classify.js";
 import { readCcTranscripts, type TranscriptBatch } from "./transcript-reader.js";
 import { readHermesSessions } from "./hermes-transcript-reader.js";
 import { readPiTranscripts } from "./pi-transcript-reader.js";
@@ -38,8 +40,10 @@ import { readOpencodeSessions } from "./opencode-transcript-reader.js";
 import { initFeatures } from "./features.js";
 import { configureDecay, configureRecall, configureScoring } from "./retrieval.js";
 import { loadState, updateState, migrateLegacyState } from "./state.js";
+import { stayOn029PointerSentence, stayOn029PointerSuppressed } from "./stay-on-029-notice.js";
 import { migrateIdentityDir } from "./identity-store.js";
 import { openCursorStore, pruneCursors } from "./capture-cursors.js";
+import { exclusionMatcher, exclusionRowMatcher, fetchExcludedList, readExclusionsFromFile } from "./exclusions.js";
 import { captureBatches, acquireCaptureLock, type PostFn, type PostResult, type DistillBody } from "./capture.js";
 import { drainDistillQueue, type YieldStatus } from "./distill-queue.js";
 import { parseProjectAliases } from "./project-canonicalize.js";
@@ -175,7 +179,8 @@ export function computeSince(
  *  self-capture works regardless of the localhost-bypass marker (#271 root-cause fix). */
 function makeLocalPost(port: number, authToken?: string, deadline?: RunDeadline): PostFn {
   return async (body: DistillBody): Promise<PostResult> => {
-    const resp = await fetch(`http://127.0.0.1:${port}/distill`, {
+    // #752: the session text rides the body — a redirect is refused.
+    const resp = await fetchNoRedirect(`http://127.0.0.1:${port}/distill`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -187,15 +192,20 @@ function makeLocalPost(port: number, authToken?: string, deadline?: RunDeadline)
       // between-segments check is the clean stop; this is the hard bound
       // for the POST in flight when the deadline expires mid-wait.
       signal: AbortSignal.timeout(postTimeoutMs(deadline)),
-    });
+      // #752 round 1: the error names the transport's own base — the loopback
+      // origin here, the configured server address below — never the
+      // request's path or the session's text.
+    }, { base: `http://127.0.0.1:${port}` });
     return normalizePostResult(resp);
   };
 }
 
-/** POST /distill transport for client mode — remote URL + optional bearer token. */
-function makeRemotePost(serverUrl: string, authToken?: string, deadline?: RunDeadline): PostFn {
+/** POST /distill transport for client mode — remote URL + optional bearer token.
+ *  #752: exported for the redirect tests — the real transport, not a copy. */
+export function makeRemotePost(serverUrl: string, authToken?: string, deadline?: RunDeadline): PostFn {
   return async (body: DistillBody): Promise<PostResult> => {
-    const resp = await fetch(`${serverUrl}/distill`, {
+    // #752: the session text rides the body — a redirect is refused.
+    const resp = await fetchNoRedirect(`${serverUrl}/distill`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -203,7 +213,7 @@ function makeRemotePost(serverUrl: string, authToken?: string, deadline?: RunDea
       },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(postTimeoutMs(deadline)),
-    });
+    }, { base: serverUrl });
     return normalizePostResult(resp);
   };
 }
@@ -481,8 +491,29 @@ export async function runNightly(options: {
 
   // Check mode: client or server
   const savedConfig = readNightlyConfig(stateDir);
+  // #799: the pointer to the way back — ONE line per run, none once the
+  // install stays on 0.29 (then the log stays about the run).
+  if (!stayOn029PointerSuppressed(savedConfig)) {
+    console.log(`[hicortex] ${stayOn029PointerSentence()}`);
+  }
   // 0.16.8 upgrade guard: warn if ignored per-stage keys are still present.
   warnIgnoredConfigKeys(savedConfig);
+
+  // #688 step 4 (PR T; PR T2 — ONE HOME): the enforcement TRANSITION record
+  // — written at the nightly's START, before the first stage (evict-only,
+  // capture, consolidation — every mode's stages come after this point),
+  // server mode only. The licence family's home is the CONFIGURATION home
+  // (this stateDir IS it, by the nightly's own resolution); the database's
+  // directory is passed as the writer's SECOND place — an existence check
+  // for a configuration only, never written — so an installation that
+  // relocated its database still gets its window. Idempotent and fail-soft:
+  // it writes nothing over a home the installer created (the creation record
+  // is the marker), a client-mode home, or one that already carries it, and
+  // a failed write never stops the run — the next start tries again. Nothing
+  // is enforced yet.
+  if (savedConfig?.mode !== "client") {
+    ensureEnforcementRecord(stateDir, new Date(), { databaseDir: dirname(resolveDbPath(options.dbPath)) });
+  }
 
   // Evict-only (#317): the pure-DB maintenance mode. Branches BEFORE the
   // watchdog gate, the agentId self-heal, and every capture/LLM step — the
@@ -581,6 +612,13 @@ export async function runNightly(options: {
     await runClientNightly(savedConfig, dryRun, stateDir, recaptureWindowDays, watchdog);
     return;
   }
+
+  // Server mode from here. Installs whose config predates knowledge domains
+  // still run the legacy project-grouping consolidation — ONE warning per
+  // nightly run naming the fix (re-run init). Below the client branch on
+  // purpose: a client machine never consolidates locally, so its missing
+  // `domains` key is not legacy mode.
+  warnLegacyProjectGroupingMode(savedConfig);
 
   const dbPath = resolveDbPath(options.dbPath);
   // #192: consolidation's decay/prune stage must score with the same clock as
@@ -730,6 +768,16 @@ export async function runNightly(options: {
     // consolidateOnly (hosted service): skip capture entirely. The hosted
     // consolidation timer uses this so per-tenant nightly runs don't ingest the
     // operator's local sessions into the tenant's DB.
+    // #669: the excluded list for THIS server's own capture and for the inbox
+    // drain below, read strictly (a missing config is an empty list; a corrupt
+    // one is NOT — capture nothing and hold the drain, never "nothing excluded").
+    const exclusionsRead = readExclusionsFromFile(join(stateDir, "config.json"));
+    if (!exclusionsRead.ok) {
+      console.error(
+        `[hicortex] The excluded list cannot be read (${exclusionsRead.reason === "unreadable_config" ? "config.json is unreadable or not valid JSON" : "a malformed 'excluded' value in config.json"}) — ` +
+        `capturing NOTHING and draining NOTHING this run; fix config.json.`,
+      );
+    }
     if (consolidateOnly) {
       console.log("[hicortex] consolidate-only run — capture skipped");
     } else {
@@ -759,70 +807,77 @@ export async function runNightly(options: {
       hadTransientFailure = true;
     } else {
       try {
-        // Step 1: Read new transcripts (CC + Hermes + Pi + OpenClaw). Discovery
-        // is whole-session by mtime/ended_at; per-session cursors slice each
-        // discovered session down to its unseen delta (#189).
-        const since = computeSince(
-          stateDir,
-          recaptureWindowDays,
-          undefined,
-          readPositiveConfig(savedConfig ?? {}, "firstRunLookbackDays", DEFAULT_FIRST_RUN_LOOKBACK_DAYS),
-        );
-        if (recaptureWindowDays) {
-          console.log(`[hicortex] --recapture-window ${recaptureWindowDays}d: reading transcripts since ${since.toISOString()}`);
+        if (!exclusionsRead.ok) {
+          // Fail closed: any session might be an excluded one. The watermark holds.
+          hadTransientFailure = true;
         } else {
-          console.log(`[hicortex] Reading transcripts since ${since.toISOString()}`);
-        }
-
-        const cursorStore = openCursorStore(stateDir);
-        const cursorMap = cursorStore.map();
-        ccBatches = readCcTranscripts(since, undefined, cursorMap);
-        hermesBatches = readHermesSessions(since, undefined, cursorMap);
-        // Pi is a supported harness (readPiTranscripts no-ops when
-        // ~/.pi/agent/sessions is absent). Retired only on specific deployments
-        // by simply having no Pi session files — not removed from the pipeline.
-        piBatches = readPiTranscripts(since, undefined, cursorMap);
-        // OpenClaw persists sessions in the Pi v3 format at ~/.openclaw/agents/;
-        // no-ops when OC isn't installed.
-        ocBatches = readOcTranscripts(since, undefined, cursorMap);
-        // opencode persists sessions in one SQLite store
-        // (~/.local/share/opencode/opencode.db); no-ops when opencode isn't
-        // installed (#347).
-        opencodeBatches = readOpencodeSessions(since, undefined, cursorMap);
-        batches = [...ccBatches, ...hermesBatches, ...piBatches, ...ocBatches, ...opencodeBatches];
-        if (ccBatches.length > 0) console.log(`[hicortex] Found ${ccBatches.length} CC session(s)`);
-        if (hermesBatches.length > 0) console.log(`[hicortex] Found ${hermesBatches.length} Hermes session(s)`);
-        if (piBatches.length > 0) console.log(`[hicortex] Found ${piBatches.length} Pi session(s)`);
-        if (ocBatches.length > 0) console.log(`[hicortex] Found ${ocBatches.length} OpenClaw session(s)`);
-        if (opencodeBatches.length > 0) console.log(`[hicortex] Found ${opencodeBatches.length} opencode session(s)`);
-        console.log(`[hicortex] Total: ${batches.length} new session(s)`);
-
-        if (batches.length === 0 && !dryRun) {
-          console.log(
-            captureOnly
-              ? `[hicortex] No new transcripts. Nothing to capture.`
-              : `[hicortex] No new transcripts. Running consolidation only.`,
+          // Step 1: Read new transcripts (CC + Hermes + Pi + OpenClaw). Discovery
+          // is whole-session by mtime/ended_at; per-session cursors slice each
+          // discovered session down to its unseen delta (#189).
+          const since = computeSince(
+            stateDir,
+            recaptureWindowDays,
+            undefined,
+            readPositiveConfig(savedConfig ?? {}, "firstRunLookbackDays", DEFAULT_FIRST_RUN_LOOKBACK_DAYS),
           );
-        }
+          if (recaptureWindowDays) {
+            console.log(`[hicortex] --recapture-window ${recaptureWindowDays}d: reading transcripts since ${since.toISOString()}`);
+          } else {
+            console.log(`[hicortex] Reading transcripts since ${since.toISOString()}`);
+          }
 
-        // Step 2: pack each session's delta into ≤60K segments and POST to the
-        // local daemon via /distill; cursors advance on confirmed success.
-        // source_agent_id / source_domain are per-client provenance from
-        // config.json (agentId / sourceDomain) — attribution only, no filtering.
-        const result = await captureBatches(batches, {
-          post: makeLocalPost(port, savedConfig?.authToken as string | undefined, deadline),
-          cursorStore,
-          dryRun,
-          sourceAgentId: savedConfig?.agentId as string | undefined,
-          sourceDomain: savedConfig?.sourceDomain as string | undefined,
-          sourceMachine: resolveCaptureMachine(savedConfig),
-          deadline,
-        });
-        memoriesIngested = result.memoriesIngested;
-        distillUsage = result.distillUsage;
-        // A 429/401 stop must hold the watermark too (fix 1): the loop abandoned
-        // the remaining sessions, and mtime discovery would never re-find them.
-        hadTransientFailure = result.hadTransientFailure || result.stopped !== undefined;
+          const cursorStore = openCursorStore(stateDir);
+          const cursorMap = cursorStore.map();
+          ccBatches = readCcTranscripts(since, undefined, cursorMap);
+          hermesBatches = readHermesSessions(since, undefined, cursorMap);
+          // Pi is a supported harness (readPiTranscripts no-ops when
+          // ~/.pi/agent/sessions is absent). Retired only on specific deployments
+          // by simply having no Pi session files — not removed from the pipeline.
+          piBatches = readPiTranscripts(since, undefined, cursorMap);
+          // OpenClaw persists sessions in the Pi v3 format at ~/.openclaw/agents/;
+          // no-ops when OC isn't installed.
+          ocBatches = readOcTranscripts(since, undefined, cursorMap);
+          // opencode persists sessions in one SQLite store
+          // (~/.local/share/opencode/opencode.db); no-ops when opencode isn't
+          // installed (#347).
+          opencodeBatches = readOpencodeSessions(since, undefined, cursorMap);
+          batches = [...ccBatches, ...hermesBatches, ...piBatches, ...ocBatches, ...opencodeBatches];
+          if (ccBatches.length > 0) console.log(`[hicortex] Found ${ccBatches.length} CC session(s)`);
+          if (hermesBatches.length > 0) console.log(`[hicortex] Found ${hermesBatches.length} Hermes session(s)`);
+          if (piBatches.length > 0) console.log(`[hicortex] Found ${piBatches.length} Pi session(s)`);
+          if (ocBatches.length > 0) console.log(`[hicortex] Found ${ocBatches.length} OpenClaw session(s)`);
+          if (opencodeBatches.length > 0) console.log(`[hicortex] Found ${opencodeBatches.length} opencode session(s)`);
+          console.log(`[hicortex] Total: ${batches.length} new session(s)`);
+
+          if (batches.length === 0 && !dryRun) {
+            console.log(
+              captureOnly
+                ? `[hicortex] No new transcripts. Nothing to capture.`
+                : `[hicortex] No new transcripts. Running consolidation only.`,
+            );
+          }
+
+          // Step 2: pack each session's delta into ≤60K segments and POST to the
+          // local daemon via /distill; cursors advance on confirmed success.
+          // source_agent_id / source_domain are per-client provenance from
+          // config.json (agentId / sourceDomain) — attribution only, no filtering.
+          const result = await captureBatches(batches, {
+            post: makeLocalPost(port, savedConfig?.authToken as string | undefined, deadline),
+            cursorStore,
+            dryRun,
+            sourceAgentId: savedConfig?.agentId as string | undefined,
+            sourceDomain: savedConfig?.sourceDomain as string | undefined,
+            sourceMachine: resolveCaptureMachine(savedConfig),
+            deadline,
+            // #669: this server's own sessions obey its own excluded list too.
+            isExcluded: exclusionMatcher(exclusionsRead.res),
+          });
+          memoriesIngested = result.memoriesIngested;
+          distillUsage = result.distillUsage;
+          // A 429/401 stop must hold the watermark too (fix 1): the loop abandoned
+          // the remaining sessions, and mtime discovery would never re-find them.
+          hadTransientFailure = result.hadTransientFailure || result.stopped !== undefined;
+        }
       } finally {
         releaseLock();
       }
@@ -885,6 +940,15 @@ export async function runNightly(options: {
         // model) until it is unarchived — derived from the SAME resolved list
         // the clients above were built from.
         archivedSpaces: archivedSpaceIds(spaceRes.spaces),
+        // #669: queued segments delivered before their folder or agent was
+        // excluded are dropped here, undistilled; an unreadable list holds the
+        // whole drain (fail closed).
+        ...(exclusionsRead.ok
+          ? {
+              // #843: the translated path AND the original folder of a queued row are each judged.
+              isExcluded: exclusionRowMatcher(exclusionsRead.res),
+            }
+          : { exclusionsUnreadable: true }),
       });
       // #5 metering, same as the daemon's sync path: record tokens against
       // the monthly budget (incl. a failed item's partial usage) and fold
@@ -1036,7 +1100,8 @@ export async function runNightly(options: {
               // as the eval/test seam.
             },
               // #405: the ONE per-run LLM-call ceiling (default 5000;
-              // consolidateMaxLlmCalls honored as a deprecated alias).
+              // resolveNightlyLlmCallBudget — the removed
+              // consolidateMaxLlmCalls alias sets nothing).
               // (#206-B: the retired supersession stage's options slot sat
               // here — removed with the stage; true-update detection is 3.8's.)
               resolveNightlyLlmCallBudget(savedConfig),
@@ -1589,55 +1654,78 @@ async function runClientNightly(
   let hadTransientFailure = false;
 
   try {
-    // Read new transcripts (CC + Hermes + Pi + OpenClaw). Client reads local
-    // logs, denoises, and POSTs the denoised text to the server's /distill
-    // endpoint. All readers no-op when their harness isn't installed. Per-session
-    // cursors slice each discovered session to its unseen delta (#189).
-    const since = computeSince(
-      stateDir,
-      recaptureWindowDays,
-      undefined,
-      readPositiveConfig(config ?? {}, "firstRunLookbackDays", DEFAULT_FIRST_RUN_LOOKBACK_DAYS),
-    );
-    if (recaptureWindowDays) {
-      console.log(`[hicortex] --recapture-window ${recaptureWindowDays}d: reading transcripts since ${since.toISOString()}`);
+    // #669: the server's excluded list, fetched BEFORE any session is read.
+    // This is the client-side half of "nothing from this folder leaves this
+    // machine": a session on the list is skipped before it is packed or sent.
+    // 404 = a server that predates the list → proceed, saying so once. Any
+    // other outcome (unreachable, 401, 5xx, an unreadable answer) → capture
+    // NOTHING this run and hold every cursor and the watermark — failing open
+    // here would send exactly what the operator asked to keep off the wire.
+    const exclusions = await fetchExcludedList(serverUrl, authToken);
+    if (exclusions.kind === "failed") {
+      console.error(
+        `[hicortex] Could not read the server's excluded list (${exclusions.reason}) — capturing NOTHING this run; ` +
+        `every cursor and the watermark are held. Will retry next run.`,
+      );
+      // Visible to the scheduler like an unreachable server (the preflight above does the same).
+      process.exitCode = 1;
+      hadTransientFailure = true;
     } else {
-      console.log(`[hicortex] Reading transcripts since ${since.toISOString()}`);
-    }
+      if (exclusions.kind === "unsupported") {
+        console.log(`[hicortex] The server has no excluded list (HTTP 404, an older version) — no exclusions are enforced on this run.`);
+      }
+      const isExcluded = exclusions.kind === "list" ? exclusionMatcher(exclusions.list) : undefined;
+      // Read new transcripts (CC + Hermes + Pi + OpenClaw). Client reads local
+      // logs, denoises, and POSTs the denoised text to the server's /distill
+      // endpoint. All readers no-op when their harness isn't installed. Per-session
+      // cursors slice each discovered session to its unseen delta (#189).
+      const since = computeSince(
+        stateDir,
+        recaptureWindowDays,
+        undefined,
+        readPositiveConfig(config ?? {}, "firstRunLookbackDays", DEFAULT_FIRST_RUN_LOOKBACK_DAYS),
+      );
+      if (recaptureWindowDays) {
+        console.log(`[hicortex] --recapture-window ${recaptureWindowDays}d: reading transcripts since ${since.toISOString()}`);
+      } else {
+        console.log(`[hicortex] Reading transcripts since ${since.toISOString()}`);
+      }
 
-    const cursorStore = openCursorStore(stateDir);
-    const cursorMap = cursorStore.map();
-    ccBatches = readCcTranscripts(since, undefined, cursorMap);
-    hermesBatches = readHermesSessions(since, undefined, cursorMap);
-    piBatches = readPiTranscripts(since, undefined, cursorMap);
-    ocBatches = readOcTranscripts(since, undefined, cursorMap);
-    opencodeBatches = readOpencodeSessions(since, undefined, cursorMap);
-    batches = [...ccBatches, ...hermesBatches, ...piBatches, ...ocBatches, ...opencodeBatches];
-    if (ccBatches.length > 0) console.log(`[hicortex] Found ${ccBatches.length} CC session(s)`);
-    if (hermesBatches.length > 0) console.log(`[hicortex] Found ${hermesBatches.length} Hermes session(s)`);
-    if (piBatches.length > 0) console.log(`[hicortex] Found ${piBatches.length} Pi session(s)`);
-    if (ocBatches.length > 0) console.log(`[hicortex] Found ${ocBatches.length} OpenClaw session(s)`);
-    if (opencodeBatches.length > 0) console.log(`[hicortex] Found ${opencodeBatches.length} opencode session(s)`);
-    console.log(`[hicortex] Total: ${batches.length} new session(s)`);
+      const cursorStore = openCursorStore(stateDir);
+      const cursorMap = cursorStore.map();
+      ccBatches = readCcTranscripts(since, undefined, cursorMap);
+      hermesBatches = readHermesSessions(since, undefined, cursorMap);
+      piBatches = readPiTranscripts(since, undefined, cursorMap);
+      ocBatches = readOcTranscripts(since, undefined, cursorMap);
+      opencodeBatches = readOpencodeSessions(since, undefined, cursorMap);
+      batches = [...ccBatches, ...hermesBatches, ...piBatches, ...ocBatches, ...opencodeBatches];
+      if (ccBatches.length > 0) console.log(`[hicortex] Found ${ccBatches.length} CC session(s)`);
+      if (hermesBatches.length > 0) console.log(`[hicortex] Found ${hermesBatches.length} Hermes session(s)`);
+      if (piBatches.length > 0) console.log(`[hicortex] Found ${piBatches.length} Pi session(s)`);
+      if (ocBatches.length > 0) console.log(`[hicortex] Found ${ocBatches.length} OpenClaw session(s)`);
+      if (opencodeBatches.length > 0) console.log(`[hicortex] Found ${opencodeBatches.length} opencode session(s)`);
+      console.log(`[hicortex] Total: ${batches.length} new session(s)`);
 
-    if (batches.length === 0) {
-      console.log(`[hicortex] Nothing to capture.`);
-    } else {
-      const result = await captureBatches(batches, {
-        post: makeRemotePost(serverUrl, authToken),
-        cursorStore,
-        dryRun,
-        // Per-client provenance from config.json (agentId / sourceDomain). The
-        // server stores these alongside source_agent; nothing filters on them.
-        sourceAgentId: config.agentId as string | undefined,
-        sourceDomain: config.sourceDomain as string | undefined,
-        sourceMachine: resolveCaptureMachine(config),
-      });
-      memoriesIngested = result.memoriesIngested;
-      sessionsSent = result.sessionsSent;
-      // A 401 (bad credentials) or 429 (server cap) stop must hold the watermark
-      // too (fix 1): the loop abandoned the remaining sessions.
-      hadTransientFailure = result.hadTransientFailure || result.stopped !== undefined;
+      if (batches.length === 0) {
+        console.log(`[hicortex] Nothing to capture.`);
+      } else {
+        const result = await captureBatches(batches, {
+          post: makeRemotePost(serverUrl, authToken),
+          cursorStore,
+          dryRun,
+          // Per-client provenance from config.json (agentId / sourceDomain). The
+          // server stores these alongside source_agent; nothing filters on them.
+          sourceAgentId: config.agentId as string | undefined,
+          sourceDomain: config.sourceDomain as string | undefined,
+          sourceMachine: resolveCaptureMachine(config),
+          isExcluded,
+        });
+        memoriesIngested = result.memoriesIngested;
+        sessionsSent = result.sessionsSent;
+        // A 401 (bad credentials) or 429 (server cap) stop must hold the watermark
+        // too (fix 1): the loop abandoned the remaining sessions.
+        hadTransientFailure = result.hadTransientFailure || result.stopped !== undefined;
+      }
     }
   } finally {
     releaseLock();

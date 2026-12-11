@@ -56,6 +56,7 @@
 
 import { workspaceAgentId } from "./learnings-identity.js";
 import { loadConfig } from "./identity-cli.js";
+import { fetchNoRedirect, RedirectedError } from "./request.js";
 import { basename } from "node:path";
 
 const DEFAULT_PORT = 8787;
@@ -193,16 +194,22 @@ async function readBodyError(resp: Response): Promise<string | undefined> {
   }
 }
 
+/** #752 addition A: a refused redirect explains itself (its message names
+ *  the configured address and the fix); every other transport failure keeps
+ *  the closed vocabulary. */
+function describeSpacesTransportFailure(err: unknown): string {
+  return err instanceof RedirectedError ? err.message : describeSpacesFailure(null);
+}
 /** GET /spaces. Throws SpacesCliError with a clear message on any failure. */
 export async function getSpaces(target: SpacesServerTarget): Promise<SpacesListResponse> {
   let resp: Response;
   try {
-    resp = await fetch(`${target.baseUrl}/spaces`, {
+    resp = await fetchNoRedirect(`${target.baseUrl}/spaces`, {
       headers: authHeaders(target.authToken),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-  } catch {
-    throw new SpacesCliError(`GET /spaces failed — ${describeSpacesFailure(null)}`);
+    }, { base: target.baseUrl });
+  } catch (err) {
+    throw new SpacesCliError(`GET /spaces failed — ${describeSpacesTransportFailure(err)}`);
   }
   if (!resp.ok) {
     throw new SpacesCliError(`GET /spaces failed — ${describeSpacesFailure(resp.status, await readBodyError(resp))}`);
@@ -229,14 +236,14 @@ async function spacesRequest<T>(
   const label = `${method} ${path}`;
   let resp: Response;
   try {
-    resp = await fetch(`${target.baseUrl}${path}`, {
+    resp = await fetchNoRedirect(`${target.baseUrl}${path}`, {
       method,
       headers: { "Content-Type": "application/json", ...authHeaders(target.authToken) },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-  } catch {
-    throw new SpacesCliError(`${label} failed — ${describeSpacesFailure(null)}`);
+    }, { base: target.baseUrl });
+  } catch (err) {
+    throw new SpacesCliError(`${label} failed — ${describeSpacesTransportFailure(err)}`);
   }
   if (!resp.ok) {
     throw new SpacesCliError(`${label} failed — ${describeSpacesFailure(resp.status, await readBodyError(resp))}`);

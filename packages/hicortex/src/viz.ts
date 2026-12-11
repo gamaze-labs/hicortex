@@ -23,12 +23,20 @@
  *    request path is never joined into the filesystem path; the served path
  *    comes from a fixed lookup table, so traversal is impossible by
  *    construction. Public like the /viz shell (static public code, no data).
+ *
+ * 4. createFrameGuard — the daemon-wide frame refusal (#786): every response
+ *    the daemon finishes, except the allowlisted vendor bundles, carries
+ *    X-Frame-Options: DENY and Content-Security-Policy: frame-ancestors
+ *    'none', so the console page and /viz cannot be embedded in a frame of
+ *    any origin (the framed-page clickjack path against the loopback write
+ *    controls). Registered FIRST in mcp-server.ts — see its own comment.
  */
 
 import type express from "express";
 import { timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isLoopbackHost } from "./loopback-host.js";
 
 // ---------------------------------------------------------------------------
 // Vendored renderer assets (#139)
@@ -45,6 +53,27 @@ export const VIZ_VENDOR_FILES: ReadonlySet<string> = new Set([
   "3d-force-graph.min.js",
   "force-graph.min.js",
 ]);
+
+/**
+ * The ONE vendor/non-vendor line (#139, reused by #786): a request is a
+ * vendor-bundle request exactly when it is a GET whose path names an
+ * ALLOWLISTED file under /viz/vendor/. The name is percent-DECODED before the
+ * lookup so every reader of the line agrees on one canonical form —
+ * traversal sequences decode to strings containing "/" or "..", which are
+ * never on the allowlist. Both the auth exemption below and the frame guard
+ * ask THIS predicate, so the line cannot drift between them.
+ */
+export function isAllowlistedVizVendorRequest(method: string, path: string): boolean {
+  if (method !== "GET" || !path.startsWith("/viz/vendor/")) return false;
+  let file = "";
+  try {
+    file = decodeURIComponent(path.slice("/viz/vendor/".length));
+  } catch {
+    // malformed percent-encoding — not a vendor file
+    return false;
+  }
+  return VIZ_VENDOR_FILES.has(file);
+}
 
 // ---------------------------------------------------------------------------
 // Auth middleware
@@ -90,7 +119,15 @@ function safeBearerMatch(
  * `allowLocalhostBypass` (0.18, #110 §2/#271): when false (or omitted), the
  * localhost bypass is DISABLED — localhost connections need the bearer token
  * like any other (fail-closed). When true, localhost loopback (127.0.0.1,
- * ::1, ::ffff:127.0.0.1) bypasses auth as before. The marker file
+ * ::1, ::ffff:127.0.0.1) bypasses auth as before — but, since #762b, only
+ * when the request's own Host header is ALSO a loopback form (localhost, a
+ * 127.x.y.z address, [::1], each with any port, or no Host at all): a
+ * loopback CONNECTION alone is not enough, because a site name made to point
+ * at loopback makes a browser's request arrive from loopback too, with that
+ * name as its Host (#584 — everything sat behind the bypass, including the
+ * route that answers the connection token). A same-box proxy that forwards
+ * the public name is therefore caught by this and needs the token — the
+ * intended behaviour (isLoopbackHost, loopback-host.ts). The marker file
  * `~/.hicortex/.allow-localhost-bypass` (written by self-hosted init) gates
  * this — a hosted tenant dir is fail-closed by default. mcp-server.ts captures
  * the marker state once at boot and passes it in (no per-request stat).
@@ -148,21 +185,21 @@ export function createAuthMiddleware(
     // The pinned renderer bundles the /viz page loads (#139) are public for
     // the same reason as the shell: static third-party code shipped verbatim
     // in the npm tarball, zero data. Kept tight: GET only, and ONLY names on
-    // the allowlist. The name is percent-DECODED before the lookup so this
-    // check and vizVendorHandler (which sees Express's decoded req.params)
-    // agree on one canonical form — traversal sequences decode to strings
-    // containing "/" or "..", which are never on the allowlist.
-    if (req.method === "GET" && req.path.startsWith("/viz/vendor/")) {
-      let file = "";
-      try {
-        file = decodeURIComponent(req.path.slice("/viz/vendor/".length));
-      } catch {
-        // malformed percent-encoding — not a vendor file, fall through to auth
-      }
-      if (VIZ_VENDOR_FILES.has(file)) return next();
-    }
+    // the allowlist (isAllowlistedVizVendorRequest — the shared
+    // vendor/non-vendor line, percent-decoded so this check and
+    // vizVendorHandler, which sees Express's decoded req.params, agree on one
+    // canonical form; traversal sequences decode to strings containing "/" or
+    // "..", which are never on the allowlist).
+    if (isAllowlistedVizVendorRequest(req.method, req.path)) return next();
     const ip = req.ip ?? req.socket.remoteAddress ?? "";
-    if (bypassEnabled && (ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1")) return next();
+    // #762b — a loopback CONNECTION is not enough: a name made to point at
+    // loopback makes a browser's request arrive from loopback too, with that
+    // name as its Host, so the bypass also demands a loopback HOST
+    // (localhost, a 127.x.y.z address, [::1] — each with any port — or no
+    // Host header at all, which a program may send and a browser never
+    // does). A same-box proxy forwarding the public name is caught by this
+    // and needs the token — the intended behaviour (isLoopbackHost).
+    if (bypassEnabled && (ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1") && isLoopbackHost(req.headers.host)) return next();
     // Constant-time bearer check (#254). When authTokenPrevious is set, BOTH
     // tokens are compared every request (no short-circuit) so timing cannot
     // reveal which one matched. The OR of the two booleans is the accept
@@ -319,5 +356,43 @@ export function vizVendorHandler(): express.RequestHandler {
         error: `Vendor asset ${file} unavailable — the package install is incomplete (assets/vendor/ missing)`,
       });
     }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Frame guard (#786) — the daemon's pages refuse to be framed
+// ---------------------------------------------------------------------------
+
+/**
+ * Every response the daemon finishes carries BOTH X-Frame-Options: DENY and
+ * Content-Security-Policy: frame-ancestors 'none' — the console page
+ * (/dashboard), /viz, and every answer those pages load from the same daemon.
+ * A page of the server's own origin framed by a hostile site is same-origin
+ * to the write guard (#762), and on a loopback install the console needs no
+ * token, so an embedded console could otherwise be overlaid and its write
+ * controls clickjacked (space delete/move, unassign, capture pause, model
+ * settings, licence accept). Both headers together: old browsers read
+ * X-Frame-Options, current ones read frame-ancestors.
+ *
+ * ONE mechanism: the daemon registers this FIRST, so every answer passes it
+ * — the pages, the data routes, the daemon's own 401/403/413 refusals, the
+ * root redirect — with no list of routes to keep in step. Setting the
+ * headers on non-HTML answers (JSON, SSE) is inert (a browser reads them
+ * only when embedding a document) and is the price of the one mechanism.
+ *
+ * The ONLY answers without the headers are the allowlisted vendor bundles
+ * (#139): pinned third-party SCRIPT files — public code, no data of
+ * anyone's, served under their own immutable-cache posture, and a script
+ * response is never a frame candidate. The line is
+ * isAllowlistedVizVendorRequest — the same predicate the auth exemption
+ * uses, so the two can never disagree about what a vendor answer is.
+ */
+export function createFrameGuard(): express.RequestHandler {
+  return (req, res, next) => {
+    if (!isAllowlistedVizVendorRequest(req.method, req.path)) {
+      res.setHeader("X-Frame-Options", "DENY");
+      res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+    }
+    next();
   };
 }

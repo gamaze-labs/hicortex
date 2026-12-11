@@ -26,6 +26,7 @@ import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
+import { fetchNoRedirect, RedirectedError } from "./request.js";
 import { isValidSectionName, isValidAgentId, SECTION_NAME_MAX } from "./identity-store.js";
 import { hicortexHome } from "./paths.js";
 
@@ -56,8 +57,6 @@ export function resolveIdentityTarget(config: Record<string, unknown>): Identity
   return { baseUrl, authToken };
 }
 
-/** Backcompat alias (#264). */
-export const resolveContextTarget = resolveIdentityTarget;
 /** Backcompat alias (#264). */
 export type ContextServerTarget = IdentityServerTarget;
 
@@ -119,16 +118,24 @@ async function readBodyError(resp: Response): Promise<string | undefined> {
   }
 }
 
+/** #752 addition A: a refused redirect explains itself (its message names
+ *  the configured address and the fix); every other transport failure keeps
+ *  the closed vocabulary. */
+function describeTransportFailure(err: unknown): string {
+  return err instanceof RedirectedError ? err.message : describeFailure(null);
+}
 /** GET /identity. Throws IdentityCliError with a clear message on any failure. */
 export async function getIdentity(target: IdentityServerTarget, agent?: string): Promise<IdentityGetResponse> {
   let resp: Response;
   try {
-    resp = await fetch(identityUrl(target.baseUrl, agent), {
+    // #752: identity text is injected into an agent's prompt — a followed
+    // redirect would hand back a stranger's answer as the server's. Refused.
+    resp = await fetchNoRedirect(identityUrl(target.baseUrl, agent), {
       headers: authHeaders(target.authToken),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-  } catch {
-    throw new IdentityCliError(`GET /identity failed — ${describeFailure(null)}`);
+    }, { base: target.baseUrl });
+  } catch (err) {
+    throw new IdentityCliError(`GET /identity failed — ${describeTransportFailure(err)}`);
   }
   if (!resp.ok) {
     throw new IdentityCliError(`GET /identity failed — ${describeFailure(resp.status, await readBodyError(resp))}`);
@@ -145,21 +152,19 @@ export async function getIdentity(target: IdentityServerTarget, agent?: string):
   return data;
 }
 
-/** Backcompat alias (#264). */
-export const getContext = getIdentity;
-
 /** PUT one section. Throws IdentityCliError with a clear message on any failure. */
 export async function putSection(target: IdentityServerTarget, name: string, content: string, agent?: string): Promise<void> {
   let resp: Response;
   try {
-    resp = await fetch(identityUrl(target.baseUrl, agent), {
+    // #752: the identity text rides the body — a redirect is refused.
+    resp = await fetchNoRedirect(identityUrl(target.baseUrl, agent), {
       method: "PUT",
       headers: { "Content-Type": "application/json", ...authHeaders(target.authToken) },
       body: JSON.stringify({ sections: { [name]: content } }),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-  } catch {
-    throw new IdentityCliError(`PUT /identity failed — ${describeFailure(null)}`);
+    }, { base: target.baseUrl });
+  } catch (err) {
+    throw new IdentityCliError(`PUT /identity failed — ${describeTransportFailure(err)}`);
   }
   if (!resp.ok) {
     throw new IdentityCliError(`PUT /identity failed — ${describeFailure(resp.status, await readBodyError(resp))}`);

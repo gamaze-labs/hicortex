@@ -1,6 +1,6 @@
 {
   "name": "@gamaze/hicortex",
-  "version": "0.29.9",
+  "version": "0.30.1",
   "description": "Persistent agent identity for AI agents — a hand-edited identity layer, nightly-distilled experience, and lessons injected every session, shared across your whole fleet. Works with Hermes, OpenClaw, Claude Code, Pi, and opencode.",
   "main": "dist/index.js",
   "bin": {
@@ -36,6 +36,8 @@
     "domains.example.json",
     "server.json",
     "README.md",
+    "LICENSE",
+    "EDITION-TERMS.md",
     "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
@@ -63,7 +65,7 @@
   "engines": {
     "node": ">=20"
   },
-  "license": "PolyForm-Noncommercial-1.0.0",
+  "license": "SEE LICENSE IN LICENSE",
   "homepage": "https://hicortex.gamaze.com",
   "repository": {
     "type": "git",

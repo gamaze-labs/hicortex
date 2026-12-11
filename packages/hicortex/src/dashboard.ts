@@ -29,6 +29,11 @@ import { gzipSync } from "node:zlib";
 
 import { formatIndexLine, memoryTitle } from "./recall-index.js";
 import { readPositiveConfig, readNonNegativeConfig, readAccount } from "./config-read.js";
+import {
+  STAY_ON_029_COMMAND,
+  stayOn029PointerSentence,
+  stayOn029PointerSuppressed,
+} from "./stay-on-029-notice.js";
 import { resolveMemorySoftCap } from "./consolidate.js";
 import { readCaptureHealth, readCaptureHealthWindow, type CaptureHealthRow } from "./capture-health.js";
 import { readMemoryPrecision, effectivePrecisionWindowDays, type MemoryPrecision } from "./recall-precision.js";
@@ -44,9 +49,12 @@ import { readQueueStats } from "./distill-queue.js";
 import { listCapturePauses, readFleetLastSeen, setCapturePause } from "./capture-pause.js";
 import { resolveConfidentialAgents, isConfidentialSourceAgent } from "./classification.js";
 import { resolveSpaces, activeSpaces, isArchivedSpace } from "./spaces.js";
-import { resolveSpacesLimit } from "./spaces-api.js";
+import { resolveEditionLimits, type EditionLimits, type LeaseLimitClaims } from "./editions.js";
+import { safeLicenseBlock, maskKeyId, type LicenseBlock } from "./license-status.js";
+import { KEY_ID_PATTERN } from "./lease-format.js";
+import { acceptLicense, licenseAcceptedRecord, LICENSE_ACCEPTANCE_VERSION } from "./license-acceptance.js";
 import { spaceRowCounts } from "./spaces-store.js";
-import { listObservedAgents } from "./observed-agents.js";
+import { listObservedAgents, activeAgentIds } from "./observed-agents.js";
 import { loadState } from "./state.js";
 import { effectiveStrength } from "./retrieval.js";
 import { deriveStage, type Stage } from "./stages.js";
@@ -238,11 +246,13 @@ export interface SpacesFleetBlock {
    *  unknown workspace first). #668: an archived space's members have moved
    *  to the shared pool, so they appear here again. */
   unassigned: Array<{ agent: string; first_seen: string; last_seen: string }>;
-  /** #662: the edition's space limit — the page locks Create at
-   *  `cap !== null && used >= cap`, naming "N of N". `cap` is null until the
-   *  licensing release fills the seam (resolveSpacesLimit). #668: `used` is
-   *  the ACTIVE count — archived spaces do not count against the cap. */
-  limits: { spaces: { used: number; cap: number | null } };
+  /** #662: the edition's limits — the page locks Create at
+   *  `cap !== null && used >= cap`, naming "N of N". #688 step 1: `agents`
+   *  joins `spaces` (the windowed active-agent count; every cap rides as
+   *  null while the limits are not in force — nothing is ever locked on null).
+   *  #668: `spaces.used` is the ACTIVE count — archived spaces do not count
+   *  against the cap. */
+  limits: { spaces: EditionLimits["spaces"]; agents: EditionLimits["agents"] };
 }
 
 /**
@@ -272,6 +282,21 @@ export interface DashboardData {
    * renders nothing when ALL are null (the self-hosted default).
    */
   account: { name: string | null; org: string | null; plan: string | null };
+  /**
+   * #799: the pointer to the way back, for the console's dismissable banner
+   * — the ONE sentence from stay-on-029-notice.ts, with the command split
+   * out so the page can render it as code. Null when the install stays on
+   * 0.29 (the banner is not rendered at all — the fact, not the pointer).
+   */
+  return_pointer: { text: string; command: string } | null;
+  /**
+   * #688 step 4 (PR P): the licence block — the ONE read model's object,
+   * verbatim, so the console needs no second fetch (/account carries it
+   * too). ADDITIVE and optional: absent only when a caller did not wire
+   * the read model (older callers); the daemon always passes it. Fail-soft
+   * by construction (the gatherer never throws).
+   */
+  license?: LicenseBlock;
   headline: {
     total_memories: number;
     /**
@@ -1005,10 +1030,20 @@ export function readAgentCircle(
  * Pure: takes a db + config, returns the block; no side effects. The page
  * hides the management section entirely when the block is absent (an older
  * server) and when there is nothing to show (the zero-change dashboard).
+ *
+ * `lease` (#688 step 2) is the verified-lease claims input the resolver
+ * consumes — optional and null-keyless by default, so every existing caller
+ * is unchanged. Since the 0.30 flip a verified lease moves the caps on the
+ * wire (Business: 50 agents, unlimited spaces).
  */
 export function readSpacesBlock(
   db: Database.Database,
   config: Record<string, unknown> | null | undefined,
+  lease: LeaseLimitClaims | null = null,
+  /** #688 step 4 (PR O): the predicate's answer — the caps reported are the
+   *  caps in force (the daemon passes the predicate's answer beside the
+   *  lease). */
+  enforced?: boolean,
 ): SpacesFleetBlock {
   const { spaces } = resolveSpaces(config);
   // Counts per space id — the SAME assembly GET /spaces uses (spaceRowCounts:
@@ -1030,6 +1065,20 @@ export function readSpacesBlock(
     .filter((o) => !assigned.has(o.agent))
     .map((o) => ({ agent: o.agent, first_seen: o.first_seen, last_seen: o.last_seen }));
 
+  // #668: the ACTIVE count — archived spaces do not count against the cap.
+  // #688 step 1: the ONE resolver carries both numbers (the same call GET
+  // /spaces makes) — the windowed active-agent count joins the space count,
+  // both caps the edition's real numbers (null only while the limits are not
+  // in force). The wire shape is the
+  // two-key projection (spaces + agents); the resolver's edition label is
+  // NOT part of this payload.
+  const limits = resolveEditionLimits({
+    activeAgentCount: activeAgentIds(db).size,
+    activeSpaceCount: activeSpaces(spaces).length,
+    lease,
+    enforced,
+  });
+
   return {
     spaces: spaces.map((s) => ({
       id: s.id,
@@ -1042,8 +1091,7 @@ export function readSpacesBlock(
       archived: s.archived === true,
     })),
     unassigned,
-    // #668: the ACTIVE count — archived spaces do not count against the cap.
-    limits: { spaces: resolveSpacesLimit(activeSpaces(spaces).length) },
+    limits: { spaces: limits.spaces, agents: limits.agents },
   };
 }
 
@@ -1054,11 +1102,22 @@ export function readSpacesBlock(
  *
  * `config` is the saved config object (for `dashboardDigestLimit`); it is read
  * DEFENSIVELY via readPositiveConfig (invalid → default + warn, never crash).
+ *
+ * `lease` (#688 step 2) is the verified-lease claims input threaded to
+ * `readSpacesBlock` — optional, null while keyless; a verified lease moves
+ * the caps on the wire.
  */
 export function handleDashboardData(
   db: Database.Database,
   query: { range?: unknown; date?: unknown },
   config: Record<string, unknown> | null | undefined,
+  lease: LeaseLimitClaims | null = null,
+  /** #688 step 4 (PR O): the predicate's answer, threaded to the spaces
+   *  block beside the lease. */
+  enforced?: boolean,
+  /** #688 step 4 (PR P): the licence block — the ONE read model's object,
+   *  carried additively (absent when the caller did not wire it). */
+  license?: LicenseBlock,
 ): { status: number; body: DashboardData } {
   const rangeParam =
     typeof query.range === "string" && VALID_RANGES.has(query.range)
@@ -1252,6 +1311,12 @@ export function handleDashboardData(
       // null when absent/not a string (page renders nothing, never "null").
       // Shared readAccount() so GET /account renders the identical shape.
       account: readAccount(config),
+      // #799: the pointer to the way back, for the console's banner. Null
+      // once the install stays on 0.29 — nothing is shown after the
+      // operator acted.
+      return_pointer: stayOn029PointerSuppressed(config)
+        ? null
+        : { text: stayOn029PointerSentence(), command: STAY_ON_029_COMMAND },
       range: rangeParam,
       headline,
       series,
@@ -1295,8 +1360,12 @@ export function handleDashboardData(
         pauses: listCapturePauses(db),
         last_seen: readFleetLastSeen(db),
         circle: readAgentCircle(db, config),
-        spaces: readSpacesBlock(db, config),
+        spaces: readSpacesBlock(db, config, lease, enforced),
       },
+      // #688 step 4 (PR P): the licence block, additively — undefined (and
+      // thus absent from the JSON) only when the caller did not wire the
+      // read model.
+      ...(license !== undefined ? { license } : {}),
       digest,
     },
   };
@@ -1310,13 +1379,32 @@ export function handleDashboardData(
 export function dashboardDataHandler(
   getDb: () => Database.Database,
   getConfig: () => Record<string, unknown> | null | undefined,
+  getLease: () => LeaseLimitClaims | null = () => null,
+  /** #688 step 4 (PR O): the predicate's answer, read per request beside
+   *  the lease (the daemon passes the predicate itself). */
+  getEnforced: () => boolean = () => false,
+  /** #688 step 4 (PR P): the licence block's gatherer — read per request,
+   *  no cache that outlives it (the coordinator's rule: the licence facts
+   *  may be read whatever the limits' state on THIS endpoint and /account
+   *  only). */
+  getLicense?: () => LicenseBlock,
 ): express.RequestHandler {
   return (req, res) => {
     try {
+      // AC-P8 (PR P): the LEASE — the limits' input — is read only when the
+      // predicate said the limits are in force; while they are off the
+      // spaces block gets null and the wire is byte-identical to today's.
+      const enforced = getEnforced();
       const { status, body } = handleDashboardData(
         getDb(),
         req.query as Record<string, unknown>,
         getConfig(),
+        enforced ? getLease() : null,
+        enforced,
+        // Fix round 1, item 3: the never-fail rule, structural — a
+        // gatherer that throws answers the unknown block (the shared
+        // wrapper), never a 500 and never the error's own text on the wire.
+        getLicense !== undefined ? safeLicenseBlock(getLicense) : undefined,
       );
       res.status(status).json(body);
     } catch (err) {
@@ -1335,12 +1423,187 @@ export function dashboardDataHandler(
  */
 export function accountHandler(
   getConfig: () => Record<string, unknown> | null | undefined,
+  /** #688 step 4 (PR P): the licence block's gatherer — the SAME object
+   *  /dashboard/data carries, so the console needs no second fetch.
+   *  Optional and additive: absent only when a caller did not wire it. */
+  getLicense?: () => LicenseBlock,
 ): express.RequestHandler {
   return (_req, res) => {
     try {
-      res.status(200).json({ account: readAccount(getConfig()) });
+      // Fix round 1, item 3: the never-fail rule, structural — a gatherer
+      // that throws answers the unknown block, never a 500 and never the
+      // error's own text on the wire.
+      const license = getLicense !== undefined ? safeLicenseBlock(getLicense) : undefined;
+      res.status(200).json({ account: readAccount(getConfig()), ...(license !== undefined ? { license } : {}) });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  };
+}
+
+/**
+ * Express adapter for POST /license/accept (#688 step 4, PR P; fix round 1,
+ * item 1: the handler lives HERE, beside its account twins, so the tests
+ * exercise the real code — a route body hidden inside the server's boot
+ * function is executed by no test). A thin adapter over the existing writer
+ * (acceptLicense, idempotent — the first date stands), writing the SERVER's
+ * home (the `getHome` seam; the daemon passes the configuration home —
+ * where every licence record lives, never the database's directory). The
+ * guards, in order:
+ *   - the JSON content type EXACTLY: a plain-text body needs no preliminary
+ *     request in a browser, so anything else is refused (415);
+ *   - an Origin header that is PRESENT and not the server's own origin
+ *     (compared with the request's own host, scheme aside) → 403: a page
+ *     open in the user's browser must not be able to accept on their
+ *     behalf, and localhost skips authentication, so the bearer check alone
+ *     cannot be that guard. An ABSENT Origin is ALLOWED, and the reason is
+ *     the browser's own rule: a browser ALWAYS sends an Origin header on a
+ *     cross-origin POST, PUT or DELETE — so a request with no Origin header
+ *     did not come from a page on another site; it came from a local
+ *     process, which already has local access. THE ALLOWLIST NEVER OPENS
+ *     THIS ROUTE (a ruling): accepting the licence is a legal act and must
+ *     come from the server's own console — an operator may allow another
+ *     origin to write generally, but not to accept; the rule stays "the
+ *     server's own origin, or no Origin at all", whatever corsAllowedOrigins
+ *     says. The preliminary (OPTIONS) request is answered by the daemon's
+ *     global middleware before any route runs. Known cost, recorded in the
+ *     pull request: a self-hosted installation reached through a proxy that
+ *     REWRITES the Host header would be refused on this one route.
+ *   - only the exact literal in the body's licenseAccepted field — anything
+ *     else is 400 and nothing is written.
+ * The answer: 200 { licenseAccepted }. The writer never throws (its save
+ * primitive warns and swallows), so the adapter VERIFIES the record landed:
+ * a write that did not land answers 500 with a plain reason (#253: never the
+ * error's own detail), and nothing is written.
+ */
+/**
+ * The licence writes' one origin guard (#841 shares it with the acceptance):
+ * an Origin header that is PRESENT and not the server's own origin (compared
+ * with the request's own host, scheme aside) is refused with the route's own
+ * sentence. An ABSENT Origin is allowed (a browser always sends one on a
+ * cross-origin POST, PUT or DELETE, so none means a local process). The
+ * allowlist never opens a licence write. Returns true when it refused.
+ */
+function refuseForeignOrigin(req: express.Request, res: express.Response, sentence: string): boolean {
+  const origin = req.headers.origin;
+  if (origin === undefined) return false;
+  let originHost: string | null = null;
+  try {
+    originHost = new URL(origin).host;
+  } catch {
+    originHost = null; // unparseable is not the server's own origin
+  }
+  if (originHost === null || originHost !== (req.headers.host ?? null)) {
+    res.status(403).json({ error: sentence });
+    return true;
+  }
+  return false;
+}
+
+export function licenseAcceptHandler(getHome: () => string): express.RequestHandler {
+  return (req, res) => {
+    if (req.headers["content-type"] !== "application/json") {
+      res.status(415).json({ error: "Content-Type must be application/json" });
+      return;
+    }
+    if (refuseForeignOrigin(req, res, "Cross-origin license acceptance is refused")) return;
+    const value = (req.body as Record<string, unknown> | undefined | null)?.licenseAccepted;
+    if (value !== LICENSE_ACCEPTANCE_VERSION) {
+      res.status(400).json({ error: `licenseAccepted must be exactly "${LICENSE_ACCEPTANCE_VERSION}"` });
+      return;
+    }
+    try {
+      acceptLicense(getHome());
+      if (licenseAcceptedRecord(getHome()) === null) {
+        res.status(500).json({ error: "the acceptance could not be recorded — check the state file and its directory" });
+        return;
+      }
+      res.status(200).json({ licenseAccepted: LICENSE_ACCEPTANCE_VERSION });
+    } catch {
+      res.status(500).json({ error: "the acceptance could not be recorded — check the state file and its directory" });
+    }
+  };
+}
+
+/** What the daemon hands the licence-key routes: the CLI's own key switch and clear (one implementation), and whether this home may hold a key at all. */
+export interface LicenseKeyDeps {
+  /** `hicortex license key <key>` — the probe-first entry (license-cli's runLicenseKey). */
+  enterKey(keyId: string): Promise<{ code: number; lines: string[] }>;
+  /** `hicortex license key --clear` (license-cli's clearLicenseKey). */
+  clearKey(): Promise<{ code: number; lines: string[] }>;
+  /** "ok", or why this home takes no key here (a hosted tenant's license is the plan's). */
+  applicable(): "ok" | "hosted";
+}
+
+/** A key as the wire may carry it back: every occurrence of the whole id is masked. */
+function scrubKey(text: string, keyId: string): string {
+  return keyId === "" ? text : text.split(keyId).join(maskKeyId(keyId));
+}
+
+/**
+ * PUT /license/key — the console's key entry (#841). ONE code path with the
+ * CLI: the body's key goes through `runLicenseKey` (the same probe-first
+ * check-in, the same lock, the same writers), nothing here switches a key or
+ * a license itself. Guards, in order: the JSON content type EXACTLY and the
+ * own-origin rule shared with the acceptance (the allowlist never opens a
+ * licence write); a hosted home (403); the key's SHAPE (`hck-` + 32 lowercase
+ * hex) before anything else; then the shared flow. The authentication is the
+ * daemon's own middleware (bearer, or the localhost bypass) like every other
+ * console write. The key is NEVER echoed or logged: the answer carries the
+ * masked form (first eight and last four) and the flow's own lines with any
+ * whole-key occurrence masked. Status: 200 switched; 400 not a key; 409 no
+ * request was made; 422 the service's verified refusal; 502 no verified reply
+ * or it could not be stored.
+ */
+export function licenseKeyEntryHandler(deps: LicenseKeyDeps): express.RequestHandler {
+  return async (req, res) => {
+    if (req.headers["content-type"] !== "application/json") {
+      res.status(415).json({ error: "Content-Type must be application/json" });
+      return;
+    }
+    if (refuseForeignOrigin(req, res, "Cross-origin license key changes are refused")) return;
+    if (deps.applicable() !== "ok") {
+      res.status(403).json({ error: "This installation's license is managed by its hosted plan" });
+      return;
+    }
+    const key = (req.body as Record<string, unknown> | undefined | null)?.key;
+    if (typeof key !== "string" || !KEY_ID_PATTERN.test(key)) {
+      res.status(400).json({ error: 'Not a license key: a key is "hck-" followed by 32 lowercase hexadecimal characters. Nothing was changed.' });
+      return;
+    }
+    try {
+      const result = await deps.enterKey(key);
+      const lines = result.lines.map((l) => scrubKey(l, key));
+      const status = result.code === 0 ? 200 : result.code === 1 ? 409 : result.code === 2 ? 422 : 502;
+      res.status(status).json({ ok: result.code === 0, code: result.code, keyIdMasked: maskKeyId(key), lines });
+    } catch {
+      // #253: never the error's own detail (it could carry the request).
+      res.status(500).json({ error: "the key could not be entered — check the server's log" });
+    }
+  };
+}
+
+/**
+ * DELETE /license/key — `hicortex license key --clear` from the console: the
+ * CLI's own `clearLicenseKey` (the stored license and the configuration row,
+ * both under the check-in's lock, the distrust and revocation lists kept). The
+ * license ACCEPTANCE record is not touched, and the answer's lines say so (the
+ * CLI's own sentence). Same origin rule and hosted refusal as the entry; no
+ * body, so no content-type rule (a browser cannot send a cross-origin DELETE
+ * without a preliminary request, and the origin guard refuses it anyway).
+ */
+export function licenseKeyClearHandler(deps: LicenseKeyDeps): express.RequestHandler {
+  return async (req, res) => {
+    if (refuseForeignOrigin(req, res, "Cross-origin license key changes are refused")) return;
+    if (deps.applicable() !== "ok") {
+      res.status(403).json({ error: "This installation's license is managed by its hosted plan" });
+      return;
+    }
+    try {
+      const result = await deps.clearKey();
+      res.status(result.code === 0 ? 200 : 409).json({ ok: result.code === 0, code: result.code, lines: result.lines });
+    } catch {
+      res.status(500).json({ error: "the key could not be cleared — check the server's log" });
     }
   };
 }

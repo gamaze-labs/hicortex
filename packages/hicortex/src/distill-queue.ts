@@ -65,6 +65,8 @@ export interface DistillQueueRow {
    * pre-#609 clients).
    */
   workspace_path: string | null;
+  /** #843 (migration v30): the original folder when `workspace_path` is a linked worktree's translated path; the drain's exclusion re-check judges both. NULL otherwise. */
+  workspace_origin: string | null;
   source_machine: string | null;
   project: string | null;
   session_date: string | null;
@@ -94,6 +96,8 @@ export interface EnqueueDistillInput {
   source_machine?: unknown;
   /** #609: the delivery's workspace path (wire `workspace_path`). */
   workspace_path?: unknown;
+  /** #843: the original folder of a translated worktree path. */
+  workspace_origin?: unknown;
   project?: unknown;
   session_id?: unknown;
   segment_id?: unknown;
@@ -129,8 +133,8 @@ export function enqueueDistill(
     .prepare(
       `INSERT OR IGNORE INTO distill_queue
          (session_id, segment_id, source_agent, source_agent_id, source_domain,
-          workspace_path, source_machine, project, session_date, privacy, text, arrived_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          workspace_path, workspace_origin, source_machine, project, session_date, privacy, text, arrived_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       str(input.session_id),
@@ -141,6 +145,7 @@ export function enqueueDistill(
       // #609: the workspace path rides the queue row (the drain's inserts and
       // the path backfill read it back); NULL when the delivery had none.
       str(input.workspace_path),
+      str(input.workspace_origin),
       str(input.source_machine),
       str(input.project),
       // Resolve the date ONCE at delivery (mirrors the sync handler): absent
@@ -359,6 +364,26 @@ export interface DrainOptions {
    * is distilled on unarchive. Absent/empty = every pre-#668 caller.
    */
   archivedSpaces?: ReadonlySet<string>;
+  /**
+   * #669: the excluded list as a predicate over a queued row's agent and
+   * workspace. A segment delivered BEFORE its folder or agent was excluded sits
+   * in the inbox with no other check ahead of it: every matching row is
+   * DELETED here — not distilled, not stored, no model call — before anything
+   * else about the drain is decided (so it also happens with no model
+   * configured). Absent = nothing excluded (every pre-#669 caller).
+   *
+   * A DELIBERATE EXCEPTION to "what is queued always distills": exclusion is a
+   * confidentiality control, so excluded rows are dropped undistilled; the
+   * limits-and-admission rule that queued rows always distill does not apply to
+   * excluded sources.
+   */
+  isExcluded?: (row: { source_agent: string | null; workspace_path: string | null; workspace_origin: string | null }) => boolean;
+  /**
+   * #669: set when the excluded list could not be read (a corrupt config). The
+   * drain then holds EVERYTHING — no row is distilled, none deleted — because
+   * any queued segment might belong to an excluded folder. Fail closed.
+   */
+  exclusionsUnreadable?: boolean;
 }
 
 export interface DrainReport {
@@ -371,7 +396,9 @@ export interface DrainReport {
    * (the first item's distillation threw after the ladder/breaker — never a
    * tight retry loop; processed items stay done).
    */
-  outcome: "empty" | "completed" | "deferred" | "budget" | "no_llm" | "endpoint_down";
+  outcome: "empty" | "completed" | "deferred" | "budget" | "no_llm" | "endpoint_down" | "exclusions_unreadable";
+  /** #669: queued rows dropped because their agent or workspace is excluded (a count — never a name). */
+  excluded?: number;
   /** Items fully processed (distilled or duplicate-skipped) this run. */
   processed: number;
   /** Of those, items that were already stored and only had their row deleted. */
@@ -506,10 +533,39 @@ export async function drainDistillQueue(
     usage: { prompt: 0, completion: 0, total: 0 },
   };
 
-  const rows = db
+  let rows = db
     .prepare("SELECT * FROM distill_queue ORDER BY rowid ASC")
     .all() as unknown as DistillQueueRow[];
   if (rows.length === 0) return report; // the healthy steady state: depth 0
+
+  // #669: the excluded list, BEFORE any other decision about the rows.
+  if (opts.exclusionsUnreadable) {
+    console.warn(
+      `[hicortex] drain: the excluded list could not be read — ${rows.length} queued item(s) HELD, none distilled ` +
+        `or deleted until it can be (fail closed). Fix config.json.`,
+    );
+    report.outcome = "exclusions_unreadable";
+    report.remaining = rows.length;
+    return report;
+  }
+  if (opts.isExcluded) {
+    const keep: DistillQueueRow[] = [];
+    let dropped = 0;
+    for (const row of rows) {
+      if (opts.isExcluded({ source_agent: row.source_agent, workspace_path: row.workspace_path, workspace_origin: row.workspace_origin ?? null })) {
+        deleteQueuedRow(db, row.id);
+        dropped++;
+      } else {
+        keep.push(row);
+      }
+    }
+    if (dropped > 0) {
+      report.excluded = dropped;
+      console.log(`[hicortex] drain: ${dropped} queued item(s) dropped — their folder or agent is on the excluded list (not distilled, not stored)`);
+    }
+    rows = keep;
+    if (rows.length === 0) return report; // nothing left to distill
+  }
 
   // #332: confidential items with no confidential client HOLD (skip-and-
   // continue) — one warn per run, then the drain proceeds over the standard
@@ -608,6 +664,15 @@ export async function drainDistillQueue(
         stopped = "deferred";
         break outer;
       }
+
+      // #688 step 4 (PR O, fix round 1, a ruling): the drain is NOT an
+      // enforcement point. The intake is the one gate — what it admits is
+      // queued, and what is queued always distills (an item queued before
+      // the limits were in force, including one whose agent was never in
+      // the registry, distills whenever the drain reaches it; deleting a
+      // user's queued work because of a limit is not acceptable). The only
+      // removal of a queued row below is the one main has today: after a
+      // duplicate re-check or a successful distill.
 
       // Distill-time dedup re-check (the delivery-time checks ran before
       // enqueue, but the world moved since): a now-duplicate segment skips

@@ -35,6 +35,7 @@ import { hicortexHome } from "./paths.js";
 // incident's amplification mechanism). The ollama path already streams to dodge
 // this; these paths get the dispatcher instead.
 import { fetch as undiciFetch, Agent } from "undici";
+import { fetchNoRedirect } from "./request.js";
 
 export interface LlmConfig {
   baseUrl: string;
@@ -303,34 +304,6 @@ export function claudeCliConfig(claudePath: string): LlmConfig {
     model: "haiku",
     provider: "claude-cli",
   };
-}
-
-/**
- * Check if a local Ollama instance is reachable and has models loaded.
- * Returns the model name if available, null otherwise.
- */
-export async function probeOllama(
-  baseUrl = "http://localhost:11434"
-): Promise<string | null> {
-  try {
-    const resp = await fetch(`${baseUrl}/api/ps`, {
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!resp.ok) return null;
-    const data = (await resp.json()) as { models?: Array<{ name: string }> };
-    if (data.models && data.models.length > 0) {
-      return data.models[0].name;
-    }
-    // No model loaded — check if any are available
-    const tagsResp = await fetch(`${baseUrl}/api/tags`, {
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!tagsResp.ok) return null;
-    const tags = (await tagsResp.json()) as { models?: Array<{ name: string }> };
-    return tags.models?.[0]?.name ?? null;
-  } catch {
-    return null;
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -797,7 +770,7 @@ export class LlmClient {
     const url = `${this.config.baseUrl.replace(/\/$/, "")}/api/generate`;
     // Ollama can take minutes to process large contexts — use streaming to avoid
     // Node.js fetch headers timeout (default ~300s kills long Ollama inferences)
-    const resp = await fetch(url, {
+    const resp = await fetchNoRedirect(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -812,7 +785,7 @@ export class LlmClient {
         options: { num_predict: maxTokens, num_ctx: this.config.numCtx ?? 8192 },
       }),
       signal: AbortSignal.timeout(timeoutMs),
-    });
+    }, { kind: "model" });
 
     if (resp.status === 429) this.handleRateLimit(resp);
     if (!resp.ok) {
@@ -878,12 +851,12 @@ export class LlmClient {
     const waitMs = this.config.ollamaFlushWaitMs ?? 180_000;
     console.log(`[hicortex] ollama flush: unloading ${model} after ${this.ollamaCallCount} scoring calls, waiting ${waitMs / 1000}s for memory release…`);
     try {
-      await fetch(url, {
+      await fetchNoRedirect(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model, keep_alive: 0 }),
         signal: AbortSignal.timeout(60_000),
-      });
+      }, { kind: "model" });
       await new Promise((r) => setTimeout(r, waitMs));
       console.log(`[hicortex] ollama flush: complete`);
     } catch {
@@ -909,7 +882,7 @@ export class LlmClient {
     const hasVersion = /\/v\d+\/?$/.test(baseUrl);
     const url = hasVersion ? `${baseUrl}/messages` : `${baseUrl}/v1/messages`;
 
-    const resp = await undiciFetch(url, {
+    const resp = await fetchNoRedirect(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -924,7 +897,7 @@ export class LlmClient {
       signal: AbortSignal.timeout(timeoutMs),
       // #337: disable undici's hidden header/body timers (see llmDispatcher).
       dispatcher: llmDispatcher,
-    });
+    }, { fetch: undiciFetch, kind: "model" });
 
     if (resp.status === 429) this.handleRateLimit(resp);
     if (!resp.ok) {
@@ -1005,14 +978,14 @@ export class LlmClient {
       body.chat_template_kwargs = { enable_thinking: thinking };
     }
 
-    const resp = await undiciFetch(url, {
+    const resp = await fetchNoRedirect(url, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
       // #337: disable undici's hidden header/body timers (see llmDispatcher).
       dispatcher: llmDispatcher,
-    });
+    }, { fetch: undiciFetch, kind: "model" });
 
     if (resp.status === 429) this.handleRateLimit(resp);
     if (!resp.ok) {

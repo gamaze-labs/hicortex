@@ -5,6 +5,7 @@
  */
 
 import type { LlmClient, LlmUsage } from "./llm.js";
+import { fetchNoRedirect } from "./request.js";
 import { distillation } from "./prompts.js";
 import { redact, type RedactionConfig } from "./redact.js";
 import { VOLATILE_STATUS_FILTER, VOLATILE_GATE_MAX_CHARS } from "./calibration.js";
@@ -64,12 +65,12 @@ export async function detectChunkSize(
   // Query Ollama for model metadata (parameter count → speed cap)
   if (baseUrl) {
     try {
-      const resp = await fetch(`${baseUrl}/api/show`, {
+      const resp = await fetchNoRedirect(`${baseUrl}/api/show`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: model }),
         signal: AbortSignal.timeout(5000),
-      });
+      }, { kind: "model" });
       if (resp.ok) {
         const data = await resp.json() as {
           model_info?: Record<string, unknown>;

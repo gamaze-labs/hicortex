@@ -42,7 +42,7 @@ import { sanitizeSourceMachine } from "./storage.js";
  *  'paused' (#423 phase 3, D3) = deliberately skipped by the operator's
  *  capture pause — the session is NOT captured and will not be backfilled
  *  (the 200 advances the client's cursor by design). */
-export type DistillOutcome = "ok" | "skipped" | "held" | "paused";
+export type DistillOutcome = "ok" | "skipped" | "held" | "paused" | "limit_skipped";
 
 /** One /distill POST to record. The wire fields arrive as-is from the request
  *  body (machine/agent/sessionId/segmentId may be absent or mistyped) —
@@ -72,6 +72,12 @@ export interface CaptureHealthRow {
   bytes: number;
   held: number;
   retried: number;
+  /** #688 step 4 (PR O): posts refused at the agent limit — the refused
+   *  capture made visible, per machine × agent. */
+  limitSkipped: number;
+  /** The earliest refused post's timestamp, null when none — the "since
+   *  when" of an installation sitting at its cap. */
+  firstLimitSkip: string | null;
 }
 
 /** The /dashboard/data capture_health block. day=null + rows=[] when nothing
@@ -191,7 +197,9 @@ export function readCaptureHealth(db: Database.Database): CaptureHealth {
               COUNT(DISTINCT session_id) AS sessions,
               COALESCE(SUM(bytes), 0) AS bytes,
               COALESCE(SUM(outcome = 'held'), 0) AS held,
-              COALESCE(SUM(retried), 0) AS retried
+              COALESCE(SUM(retried), 0) AS retried,
+              COALESCE(SUM(outcome = 'limit_skipped'), 0) AS limitSkipped,
+              MIN(CASE WHEN outcome = 'limit_skipped' THEN ts END) AS firstLimitSkip
          FROM distill_activity
         WHERE day = ?
         GROUP BY machine, agent
@@ -229,7 +237,9 @@ export function readCaptureHealthWindow(db: Database.Database): CaptureHealthWin
               COUNT(DISTINCT session_id) AS sessions,
               COALESCE(SUM(bytes), 0) AS bytes,
               COALESCE(SUM(outcome = 'held'), 0) AS held,
-              COALESCE(SUM(retried), 0) AS retried
+              COALESCE(SUM(retried), 0) AS retried,
+              COALESCE(SUM(outcome = 'limit_skipped'), 0) AS limitSkipped,
+              MIN(CASE WHEN outcome = 'limit_skipped' THEN ts END) AS firstLimitSkip
          FROM distill_activity
         WHERE day >= ${WINDOW_CUTOFF_SQL}
         GROUP BY machine, agent

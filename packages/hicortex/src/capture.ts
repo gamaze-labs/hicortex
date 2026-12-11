@@ -13,6 +13,7 @@
  * multi-night simulation can run as a pure unit test with no HTTP listener.
  */
 
+import { workspaceCandidates, resolveMainWorkspace } from "./workspace-root.js";
 import {
   openSync,
   writeSync,
@@ -24,9 +25,12 @@ import {
   statSync,
 } from "node:fs";
 import { join, dirname } from "node:path";
+import { acquireStateLock, StateLockError } from "./state-lock.js";
 import { CONFIDENTIAL_MARKER_FILENAME } from "./confidential-marker.js";
+import type { ExclusionSubject } from "./exclusions.js";
 import { extractConversationText } from "./distiller.js";
 import type { TranscriptBatch } from "./transcript-reader.js";
+import { AGENT_LIMIT_REMEDY } from "./capture-admission.js";
 import type { CursorStore } from "./capture-cursors.js";
 import type { RunDeadline } from "./run-deadline.js";
 
@@ -101,6 +105,8 @@ export interface DistillBody {
    * Old servers ignore unknown body fields by construction.
    */
   workspace_path?: string | null;
+  /** #843: the session's original folder when `workspace_path` is its linked worktree's translated main-worktree path. */
+  workspace_origin?: string;
   /**
    * #614: the marker file's relayed CONTENT — readConfidentialMarker's walk
    * result (the trimmed first line of `.hicortex-confidential` at the
@@ -158,6 +164,34 @@ export const MARKER_READ_CAP_BYTES = 4096;
  * its content cannot be validated, so the server refuses it (fail-closed:
  * never confidential off a file we could not read).
  */
+/**
+ * #843: the marker over SEVERAL paths — the original folder and a linked
+ * worktree's translated main-worktree path. A marker found on either chain
+ * counts: the first non-empty content wins; an empty or unreadable one ("")
+ * is kept only when no other path gave a usable content (fail closed: it is
+ * refused server-side, never read as "no marker"); null when none exists.
+ */
+export function readConfidentialMarkerAcross(paths: ReadonlyArray<string | null | undefined>): string | null {
+  let sawEmpty = false;
+  for (const p of paths) {
+    const found = readConfidentialMarker(p);
+    if (found === null) continue;
+    if (found !== "") return found;
+    sawEmpty = true;
+  }
+  return sawEmpty ? "" : null;
+}
+
+/** #843: excluded when ANY of a folder's candidate paths (original, translated) matches the list. */
+export function excludedAnyPath(
+  isExcluded: (s: { workspacePath: string | null; sourceAgent: string }) => boolean,
+  workspace: string | null | undefined,
+  sourceAgent: string,
+): boolean {
+  const paths = workspaceCandidates(workspace);
+  return (paths.length > 0 ? paths : [null]).some((workspacePath) => isExcluded({ workspacePath, sourceAgent }));
+}
+
 export function readConfidentialMarker(
   workspacePath: string | null | undefined,
 ): string | null {
@@ -221,12 +255,27 @@ export interface PostResult {
    * advances); the capture loop only swaps its log line on it.
    */
   queued?: boolean;
+  /**
+   * #688 step 4 (PR O): the 200 refused the segment at the edition's agent
+   * limit — NOT "already ingested". The cursor advances exactly as for any
+   * other 200 (the ruled accepted loss); the run prints one line per agent
+   * and its summary says how many were not captured. Absent on every answer
+   * of an older server (and on every non-refusal), so old clients keep their
+   * "already ingested" line — accepted and named in the pull request.
+   */
+  limit?: boolean;
 }
 
 export type PostFn = (body: DistillBody) => Promise<PostResult>;
 
 export interface CaptureOptions {
   post: PostFn;
+  /**
+   * #688 step 4 (PR O): the run's agent label for the limit-refusal lines
+   * (the nightly passes its capture agent). Defaults to a plain "this
+   * agent" — the lines stay honest whatever the caller knows.
+   */
+  sourceAgentLabel?: string | null;
   cursorStore: CursorStore;
   dryRun?: boolean;
   /** Segment size cap; defaults to SEGMENT_MAX_CHARS. Lowered in tests. */
@@ -257,12 +306,24 @@ export interface CaptureOptions {
    * keep their 30-min unit backstop instead.
    */
   deadline?: RunDeadline;
+  /**
+   * #669: the excluded list as a predicate. A session whose workspace (every
+   * entry's, falling back to the batch's) or agent matches is NOT packed, NOT
+   * denoised, NOT sent — and its cursor advances to the end of the delta (no
+   * dup-over-loss here: an excluded session must never be re-read). A session
+   * that moves into an excluded folder mid-way is cut per segment. Absent =
+   * nothing excluded (the pre-#669 behaviour, byte for byte).
+   */
+  isExcluded?: (subject: ExclusionSubject) => boolean;
 }
 
 export interface CaptureResult {
   memoriesIngested: number;
   sessionsSent: number;
   hadTransientFailure: boolean;
+  /** #688 step 4 (PR O): per agent, the segments refused at the agent limit
+   *  this run — the accepted loss, already cursor-advanced past. */
+  limitSkippedByAgent?: Record<string, number>;
   /**
    * Set when the loop stopped early on a terminal server response: "limit"
    * (token-budget 429, mcp-server.ts's `"token budget exceeded"` gate) or
@@ -281,6 +342,13 @@ export interface CaptureResult {
    * session retries next run with its cursor untouched.
    */
   rateLimited: boolean;
+  /**
+   * #669: how many sessions were skipped whole, and how many further
+   * segments of otherwise-sent sessions, because their folder or agent is on
+   * the excluded list — counts only, never a name.
+   */
+  excludedSessions: number;
+  excludedSegments: number;
   /**
    * Sum of the successful segments' reported LLM usage (#287) — the run's
    * distill spend, for the dashboard snapshot's token totals. Zero-filled when
@@ -498,7 +566,7 @@ export async function captureBatches(
   batches: TranscriptBatch[],
   opts: CaptureOptions,
 ): Promise<CaptureResult> {
-  const { post, cursorStore, dryRun = false, segmentMaxChars = SEGMENT_MAX_CHARS, sourceAgentId, sourceDomain, sourceMachine, deadline } = opts;
+  const { post, cursorStore, dryRun = false, segmentMaxChars = SEGMENT_MAX_CHARS, sourceAgentId, sourceDomain, sourceMachine, deadline, isExcluded } = opts;
   let memoriesIngested = 0;
   let sessionsSent = 0;
   let hadTransientFailure = false;
@@ -509,12 +577,52 @@ export async function captureBatches(
   // ~15 min each at the 5-min cap, with the capture lock held) can stretch a
   // 20-session run to hours for zero accepted segments.
   let rateLimited = false;
+  // #669: excluded sessions (skipped whole) and segments (cut from a session that
+  // entered an excluded folder mid-way) — counted, never named.
+  let excludedSessions = 0;
+  let excludedSegments = 0;
   // #287: distill tokens reported by successful 201s only — skips (200) and
   // failures metered nothing client-side.
   const distillUsage = { prompt: 0, completion: 0, total: 0 };
+  // #688 step 4 (PR O): segments refused at the agent limit this run, per
+  // agent — the summary line's count, once per agent.
+  const limitSkipped = new Map<string, number>();
+  const warnedLimitAgents = new Set<string>();
+  const agentLabel =
+    typeof opts.sourceAgentLabel === "string" && opts.sourceAgentLabel !== ""
+      ? opts.sourceAgentLabel
+      : "this agent";
 
   for (const [batchIdx, batch] of batches.entries()) {
     const short = batch.sessionId.slice(0, 8);
+
+    // #669: the excluded list, applied BEFORE anything is packed, denoised or
+    // sent. The whole delta is excluded when its agent is listed, or when
+    // EVERY entry's workspace (the per-entry cwd, else the batch's) matches —
+    // a mixed session falls through and is cut per segment below. Excluded
+    // sessions advance their cursor to the end of the delta without sending
+    // anything (they must never be re-read); the log carries no name.
+    if (isExcluded) {
+      const agent = batch.sourceAgent ?? `claude-code/${batch.projectName}`;
+      const workspaces = batch.entryWorkspaces
+        ? [...new Set(batch.entryWorkspaces.map((w) => w ?? batch.workspacePath ?? null))]
+        : [batch.workspacePath ?? null];
+      if (workspaces.length > 0 && workspaces.every((workspacePath) => excludedAnyPath(isExcluded, workspacePath, agent))) {
+        excludedSessions++;
+        const end = batch.entryCursors.length > 0 ? batch.entryCursors[batch.entryCursors.length - 1] : batch.startCursor;
+        if (!dryRun && end > batch.startCursor) {
+          try {
+            cursorStore.advance(batch.cursorKey, end, batch.generation);
+          } catch (err) {
+            console.error(`[hicortex] Failed to persist capture cursor for ${batch.cursorKey}: ${err instanceof Error ? err.message : String(err)} — holding watermark`);
+            hadTransientFailure = true;
+            break;
+          }
+        }
+        continue;
+      }
+    }
+
     const segments = packSegments(
       batch.entries, batch.startCursor, batch.entryCursors, segmentMaxChars, batch.entryWorkspaces,
     );
@@ -562,7 +670,7 @@ export async function captureBatches(
     // re-reads the filesystem (readConfidentialMarker semantics unchanged).
     const markerCache = new Map<string | null, string | null>();
     const markerFor = (ws: string | null): string | null => {
-      if (!markerCache.has(ws)) markerCache.set(ws, readConfidentialMarker(ws));
+      if (!markerCache.has(ws)) markerCache.set(ws, readConfidentialMarkerAcross(workspaceCandidates(ws)));
       return markerCache.get(ws)!;
     };
 
@@ -601,6 +709,14 @@ export async function captureBatches(
       // stamped, falling back to the batch-level one when the reader had no
       // per-entry cwds (the pre-#619 single-stamp shape).
       const segWorkspace = seg.workspacePath ?? batch.workspacePath ?? null;
+      // #669: a segment of a session that entered an excluded folder part-way —
+      // never posted, never marker-walked; the cursor passes it at a boundary.
+      if (isExcluded && excludedAnyPath(isExcluded, segWorkspace, batch.sourceAgent ?? `claude-code/${batch.projectName}`)) {
+        excludedSegments++;
+        if (advancesBoundary) lastConfirmedEnd = seg.segEnd;
+        continue;
+      }
+      const segWorkspaceSent = segWorkspace ? resolveMainWorkspace(segWorkspace) : segWorkspace;
       const body: DistillBody = {
         text: seg.text,
         source_agent: batch.sourceAgent ?? `claude-code/${batch.projectName}`,
@@ -618,7 +734,11 @@ export async function captureBatches(
         // (DistillBody keeps the field documented as legacy for the skew
         // window — a #609 server reading only the boolean sees standard,
         // fail-closed, intended).
-        workspace_path: segWorkspace,
+        // #843: a linked worktree's translated main-worktree path is the workspace
+        // (it names the agent); the original folder rides next to it so the server's
+        // rules judge either.
+        workspace_path: segWorkspaceSent,
+        ...(segWorkspaceSent !== segWorkspace && segWorkspace ? { workspace_origin: segWorkspace } : {}),
         client_marker: markerFor(segWorkspace),
       };
 
@@ -659,7 +779,19 @@ export async function captureBatches(
         // Already ingested (segment-exact or legacy session dedup) — treat as
         // confirmed and advance past it (only at a boundary, per fix 11).
         if (advancesBoundary) lastConfirmedEnd = seg.segEnd;
-        if (result.skipped) console.log(`[hicortex]     Segment ${body.segment_id} already ingested`);
+        if (result.limit) {
+          // #688 step 4 (PR O): REFUSED at the agent limit — a 200 like any
+          // other, so the cursor advances exactly the same (the ruled
+          // accepted loss, pinned so a "fix" cannot appear silently). The
+          // line prints ONCE per agent per run; the summary carries the
+          // count. No retry: this is not a 429/5xx, and those branches are
+          // not entered.
+          limitSkipped.set(agentLabel, (limitSkipped.get(agentLabel) ?? 0) + 1);
+          if (!warnedLimitAgents.has(agentLabel)) {
+            warnedLimitAgents.add(agentLabel);
+            console.log(`[hicortex]     Segment ${body.segment_id} NOT captured — over the agent limit for this edition (see \`hicortex status\`)`);
+          }
+        } else if (result.skipped) console.log(`[hicortex]     Segment ${body.segment_id} already ingested`);
       } else if (result.status === 429 && isTokenBudget429(result)) {
         console.log(`[hicortex]   Memory limit reached: ${result.error}. Stopping capture.`);
         stopped = "limit";
@@ -721,7 +853,38 @@ export async function captureBatches(
     }
   }
 
-  return { memoriesIngested, sessionsSent, hadTransientFailure, stopped, rateLimited, distillUsage };
+  if (excludedSessions + excludedSegments > 0) {
+    console.log(
+      `[hicortex]   Excluded by the server's excluded list: ${excludedSessions} session${excludedSessions === 1 ? "" : "s"}` +
+      (excludedSegments > 0 ? ` and ${excludedSegments} segment${excludedSegments === 1 ? "" : "s"}` : "") +
+      ` — not read for sending, not sent`,
+    );
+  }
+
+  // The run's summary line: how many segments of which agent were not
+  // captured, and why — the SAME remedy sentence the tool's refusal text
+  // carries (Part 2's rule).
+  if (limitSkipped.size > 0) {
+    for (const [agent, count] of limitSkipped) {
+      console.log(
+        `[hicortex]     ${count} segment${count === 1 ? "" : "s"} of ${agent} not captured — over the agent limit for this edition. ${AGENT_LIMIT_REMEDY}`
+      );
+    }
+  }
+
+  return {
+    memoriesIngested,
+    sessionsSent,
+    hadTransientFailure,
+    stopped,
+    rateLimited,
+    excludedSessions,
+    excludedSegments,
+    distillUsage,
+    /** Per agent: segments refused at the agent limit this run (the accepted
+     *  loss — the cursor advanced past them; they are never re-sent). */
+    limitSkippedByAgent: Object.fromEntries(limitSkipped),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -738,8 +901,9 @@ const LOCK_FILE = "capture.lock";
  * timeout × sessions).
  */
 const LOCK_TTL_MS = 24 * 60 * 60 * 1000;
-const LOCK_POLL_MS = 2000;
 
+/** The rate-limit retry loop's own wait (the lock's sleep moved with the
+ *  lock into state-lock.ts; this one stays with its only remaining user). */
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /**
@@ -754,98 +918,28 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
  * This stops a `nightly` and a `nightly --capture-only` (an encouraged workflow)
  * from running the capture loop concurrently, which would race cursor writes and
  * emit divergent segment boundaries → real duplication.
+ *
+ * #688 step 4 (PR M): the implementation moved, verbatim, into state-lock.ts
+ * (`acquireStateLock`) so the licence check-in shares the ONE lock discipline
+ * without a second implementation — this wrapper keeps its file name and age
+ * limit (the two users' locks are two FILES, so they never block each other).
+ *
+ * #822: a lock file that cannot be CREATED (full or read-only disk, EMFILE...)
+ * is not "held by another run", but every caller's null path is the safe one
+ * (skip, hold the watermark, retry next run) and none may run unlocked — so
+ * the failure is reported on its own loud line naming the cause and answered
+ * null. The callers' own "another run holds the lock" wording follows it;
+ * the line above it is the truth.
  */
 export async function acquireCaptureLock(
   stateDir: string,
   waitMs = 0,
 ): Promise<(() => void) | null> {
-  const lockPath = join(stateDir, LOCK_FILE);
   try {
-    mkdirSync(stateDir, { recursive: true });
-  } catch {
-    /* best effort */
-  }
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    const release = tryAcquireOnce(lockPath);
-    if (release) return release;
-    if (Date.now() >= deadline) return null;
-    await sleep(Math.max(1, Math.min(LOCK_POLL_MS, deadline - Date.now())));
-  }
-}
-
-/** One acquire attempt: create-if-free, else reclaim-if-stale. */
-function tryAcquireOnce(lockPath: string): (() => void) | null {
-  const release = () => {
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      /* already gone */
-    }
-  };
-
-  const create = (): boolean => {
-    try {
-      const fd = openSync(lockPath, "wx"); // O_CREAT | O_EXCL
-      writeSync(fd, String(process.pid));
-      closeSync(fd);
-      return true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
-      throw err;
-    }
-  };
-
-  try {
-    if (create()) return release;
-
-    // Lock exists — read the holder pid and decide staleness.
-    const holderPid = readLockPid(lockPath);
-    if (!isLockStale(lockPath, holderPid)) return null; // live, recent → held
-
-    // Stale. Re-verify the file still carries the SAME pid we judged (another
-    // reclaimer may have taken it since), then unlink and re-race the O_EXCL
-    // create. A fresh holder → our create loses (EEXIST) → null (fix 12).
-    if (readLockPid(lockPath) !== holderPid) return null;
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      /* raced with another reclaimer */
-    }
-    return create() ? release : null;
-  } catch {
-    // Filesystem refused the lock op entirely — don't wedge capture; proceed
-    // without the guard (behaviour before A5).
-    return release;
-  }
-}
-
-/** Read the recorded pid, or 0 if unreadable/absent. */
-function readLockPid(lockPath: string): number {
-  try {
-    const pid = parseInt(readFileSync(lockPath, "utf-8").trim(), 10);
-    return Number.isFinite(pid) ? pid : 0;
-  } catch {
-    return 0;
-  }
-}
-
-/** Stale = no/dead pid, OR the lockfile is older than the TTL (fix 2). */
-function isLockStale(lockPath: string, holderPid: number): boolean {
-  if (!holderPid || !isProcessAlive(holderPid)) return true;
-  try {
-    return Date.now() - statSync(lockPath).mtimeMs > LOCK_TTL_MS;
-  } catch {
-    return true; // can't stat → treat as stale so we don't wedge forever
-  }
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
+    return await acquireStateLock(stateDir, { file: LOCK_FILE, ttlMs: LOCK_TTL_MS, waitMs });
   } catch (err) {
-    // ESRCH = no such process; EPERM = exists but not ours (still alive).
-    return (err as NodeJS.ErrnoException).code === "EPERM";
+    if (!(err instanceof StateLockError)) throw err;
+    console.error(`[hicortex] capture lock unavailable — ${err.message} — NOT proceeding without the lock.`);
+    return null;
   }
 }

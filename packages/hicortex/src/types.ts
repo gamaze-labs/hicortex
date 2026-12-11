@@ -650,13 +650,13 @@ export interface HicortexConfig {
   nightlyTimeBudgetMinutes?: number;
   /**
    * The ONE per-run ceiling on LLM calls across the whole nightly pipeline
-   * (#405; successor of consolidateMaxLlmCalls, #241). Consumed in run
-   * order — run order IS the fair share; a stage that exhausts the budget
+   * (#405; successor of consolidateMaxLlmCalls, #241 — that key is REMOVED
+   * and reported by the removed-keys warning, config-read.ts). Consumed in
+   * run order — run order IS the fair share; a stage that exhausts the budget
    * defers its remainder to the next run via its cursor. Bounds money/load
    * independent of latency: a fast metered or capacity-limited endpoint
    * permits thousands of calls inside the wall-clock budget. Default 5000;
-   * 0 or invalid → default. The legacy `consolidateMaxLlmCalls` key is
-   * honored as a deprecated alias for one release.
+   * 0 or invalid → default.
    */
   nightlyLlmCallBudget?: number;
   /**
@@ -1023,11 +1023,5 @@ export interface InsertMemoryOptions {
   memoryType?: string;
   baseStrength?: number;
   createdAt?: string;
-}
-
-/** Options for vector search. */
-export interface VectorSearchOptions {
-  limit?: number;
-  excludeIds?: string[];
 }
 

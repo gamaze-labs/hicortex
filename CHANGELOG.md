@@ -3,6 +3,91 @@
 All notable changes to this project are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.30.1] — 2026-12-11
+
+### Added — the console enters and clears the license key; the Agents list excludes
+
+- **The console's License view enters and removes a license key.** On an installation without a key the view shows a masked key field and the same trial note the command prints (the key's first use is the check-in the entry makes, so a fresh free key's trial starts there); with a key it offers Remove. Both go through the command's own key switch and clear (`PUT` and `DELETE /license/key`): the key's shape (`hck-` and 32 lowercase hex characters) is checked before anything else, the daemon's bearer or localhost rule applies, a request from another origin is refused whatever the operator's origin list says, a hosted home refuses, and the key is never returned or logged (answers carry the first eight and last four characters). Removing a key keeps the license acceptance record, and the answer says so.
+- **Each row of the console's Agents list has an Exclude toggle, and a header count lists what is excluded.** The toggle (two clicks to exclude) calls the existing excluded-list routes; "N excluded — show" lists the agents and folders on the list, each with an include-again control. An older server without the list shows no control.
+
+### Changed — linked git worktrees are the project they were created from
+
+- **A session run inside a linked git worktree is the same agent, the same workspace and the same exclusion, space and confidential-marker decision as the project it was created from.** The client translates the worktree's path to the same relative path inside the main worktree (found with `git rev-parse --git-dir --git-common-dir --show-toplevel`) and sends that as `workspace_path`, so the agent id is the main folder's name; the original folder rides next to it as `workspace_origin`. A normal checkout, and every subfolder of one, keeps exactly the id and path it had (agents that live as subfolders of a parent repository stay separate). Every folder rule judges both paths and applies when either matches: the excluded list (the capture, the Claude Code hooks, the Pi, opencode and OpenClaw plugins, the server's intake, the queue's drain re-check and `/excluded/check`), the space path patterns at the intake, and the confidential marker (found on either folder chain). git is run with an argument array and a 2 second timeout, once per distinct folder per run; if git cannot answer, the folder is used as before. The inbox gains a nullable `workspace_origin` column (a forward-only migration) so a queued segment is re-checked by both paths when its folder is excluded later. Memories already stored keep their attribution, and a worktree folder that has been deleted can no longer be translated.
+
+### Changed — the transition window is shown
+
+- **An existing installation inside its 30-day window now sees the window everywhere it is promised.** The license read model reported the limits as off inside the window, so `hicortex status`, `hicortex doctor` and the console never showed the end date and the console never asked the installation to accept the license. It now reports the window as its own state with one dated line, "Space limits start on <date>: Community — the default space. Register a free key before then and nothing changes." (it names the space limits only; agents are counted, not limited), and the console's acceptance overlay and what-changed banner appear inside the window until the license is accepted (`hicortex license accept` or the console's button) or dismissed for the session; accepting or declining gates nothing. An installation that has entered a key and waits for its first check-in sees "Key entered — waiting for the first check-in." on every surface and no window line. The limits themselves, the capture admission and the window's length are unchanged.
+
+### Changed — license show and key --clear
+
+- **`hicortex license show` on an installation without a key names the edition in force (Community) and the command that enters a key (`hicortex license key <key>`), with the free-key page.** `hicortex license key --clear` now says plainly that the license acceptance record is not touched by the command.
+
+### Changed — agents are counted, not limited
+
+- **The agent count no longer limits anything: no capture is refused for it, in any edition.** The console, `hicortex status` and `hicortex doctor` show how many agents captured in the last 30 days, without a cap, an over-limit label or a "not captured" note; the license block's `limits.agents` keeps `used` and reports no cap, and a lease's agent claim no longer caps the count. The edition's space limit is unchanged (creating or unarchiving a space beyond the cap is refused; existing spaces keep working). The console's plan overlay, the READMEs and the commercial summary list spaces only. `hicortex license show` and the import summary no longer print an agent line.
+
+### Added — excluded folders and agents stop receiving memory too
+
+- **An excluded folder or agent stops capture and the harness integrations' recall, lessons and identity injection.** For a Claude Code session in an excluded folder (or of an excluded agent) the recall hook and the session-start hook send nothing and print nothing: the hooks fetch the server's excluded list (cached for a minute in the home folder), match the session's folder locally and stop before any request, so the prompt, the folder and the session id never leave the machine. The Pi extension and the opencode plugin ask the server once a minute whether the session's folder or agent is excluded (only the folder path and agent id are sent, never a prompt) and, for an excluded session, inject nothing and answer their nine memory tools with "not available" without a request. If the list cannot be read or checked, the session injects and sends nothing; the last good answer is used for up to ten minutes so a brief outage does not silence recall (a folder excluded within that window is not caught client-side; the server's own check covers it wherever the request names the agent or folder), and an HTTP 404 from an older server proceeds. On the server, the read endpoints (`/recall-index`, `/learnings`, `/identity`, `/search`, `/memory`, `/recent`, `/enrich`, `/graph`) answer an excluded caller — named by `agent` and/or `workspace_path` — with their own empty shape (parameter validation and the recall turn counter behave as for any caller), record nothing for it, and answer 503 when the list is unreadable; `GET /excluded/check` answers whether a folder or agent is excluded. The OpenClaw plugin now sends its agent id and, where the gateway passes it, the workspace folder on its recall, identity and lessons calls (an installed plugin picks this up on its next update). Folder entries match only where a workspace path is carried; Hermes and OpenClaw carry no folder of their own, so only agent entries apply there, and a tool call over MCP carries no folder at all. This is not an access-control boundary: the server's token remains the trust boundary, and a process that holds it can still read through routes that carry no caller. (#833)
+
+## [0.30.0] — unreleased
+
+### Added — excluded folders and agents
+
+- **A folder or an agent can be excluded from memory entirely.** `hicortex exclude add <folder>` (or `--agent <id>`), `remove` and `list` manage an excluded list on the server (`GET /excluded`, `PUT /excluded/add|remove`, stored in `config.json` under `excluded`, in force on the next request). A folder uses the space path syntax and always covers its subfolders; an agent id is the same harness-independent id the spaces use. The capturing machine fetches the list before every nightly run and skips a matching session before it is packed, denoised or sent — nothing from an excluded folder leaves the machine — advancing that session's cursor so it is never re-read. If the list cannot be fetched (anything but an HTTP 404 from an older server), the run captures nothing and holds every cursor and the watermark; a list the server cannot read (a corrupt `config.json`, or a malformed `excluded` value; `"excluded": null` counts as no list) is an error (503), never an empty list, and the server-mode nightly then captures and drains nothing — **while `config.json` is unreadable, `/distill`, `/ingest`, capture and the drain are stopped for all agents** (fail closed; `hicortex status` says so; fix the file and everything resumes). Segments already queued on the server before their folder or agent was excluded are dropped undistilled at the next drain. Exclusion is by a session's working folder (per entry for Claude Code), not by the files it touches; symbolic links are not resolved, `..` segments and Windows drive paths are refused. The server also refuses an excluded agent or workspace on `/distill` and `/ingest` (a 200 skip: no queue entry, no model call, nothing stored). Exclusion beats spaces and the confidential marker. It stops future captures only; stored memories are untouched. Hermes sessions carry no folder, so only an agent id matches there. (#669)
+
+### Added — editions and license keys
+
+- **Editions limit how many agents and spaces an installation adds; nothing else.** Community (no key): 5 agents and the default space. Registered (a free key): 15 agents and 2 spaces. Business: 50 agents and unlimited spaces. An agent is each project, folder or repository that captures; it stays active for 30 days after its last capture. Reading, search, editing, deleting and export are never limited, and nothing stored is deleted.
+- **A capture from an agent beyond the limit is skipped, and says so.** The server answers with a skip, the console marks the agent *OVER LIMIT*, and `hicortex status` and the nightly log report it. An agent that captured within the last 30 days keeps capturing at any count, so the limit stops new agents only; an agent idle for more than 30 days counts as new again. Creating or unarchiving a space beyond the cap is refused with an error that names the limit.
+- **`hicortex license` enters and inspects a license key.** `key <key>` enters one, `key --clear` removes it, `show` prints the edition, the limits and the validity, `accept` records acceptance of the license, `import <file|token>` installs a signed license offline, and `check-in` confirms the key online now. The daemon confirms a key online about once a day; when the service is unreachable nothing changes.
+- **A free key starts a 30-day trial of the Business edition on its first use,** then the Registered limits apply.
+- **Existing installations get a 30-day window.** The first start on this release opens it; nothing is refused and no limit is shown until it ends, and the console, `status` and `doctor` name the date. A key entered inside the window applies its own limits.
+- **`status`, `doctor` and the console show the license.** `doctor` adds an advisory `license-key` row (it never changes the exit code); the console gets a License entry and an acceptance overlay. New installations accept the license by installing; an existing one accepts with `hicortex license accept` or the console. Declining runs `hicortex stay-on-029`.
+- **The daemon's daily confirmation line names the free limits when they apply,** the same as `hicortex license check-in` does.
+
+### Changed — console plans
+
+- **The console's plan overlay links the free-key sign-up page.** The Registered plan's action is a link to the sign-up page when the server's license block carries its https address (`registerUrl`), else the disabled button as before; the line under the plans is now the tax and licensing note.
+
+### Changed — license address
+
+- **The license text is linked at `https://hicortex.gamaze.com/license`** in the acceptance lines and the console.
+
+### Added — trusted verification keys
+
+- **The package trusts three verification keys of the issuing service.** The public keys ship with it; a lease or a check-in reply signed by any other key is refused. (#805)
+
+### Added — way back to 0.29
+
+- **`hicortex stay-on-029` returns an install that moved to 0.30 to the newest 0.29.x.** It sets `updateChannel` to the 0.29 line in config.json AND regenerates the scheduled daemon, nightly and — on a client — the capture job through the installer's own functions, so what runs next is `@gamaze/hicortex@0.29` (either step alone is not enough: the units' ExecStart is written at install time). Idempotent in server and client mode; prints what it did, the exact commands that undo it, and what happens to a running daemon (it keeps its loaded code until it restarts, with the restart named); a failed step is named and exits non-zero with the unit files still written. The way back is ONE exported function (`runStayOn029`) — the command delegates to it, and anything else that returns an install to 0.29 calls the same function. The console (a dismissable banner), `hicortex status`, `hicortex doctor` (an information row, never a failure) and one line per nightly run point to the command in one sentence; an install already staying on 0.29 sees the fact instead. (#799)
+
+### Changed — license
+
+- **The license changes with the next release: from 0.30.0 the software is under the Hicortex License 1.0.** The repository and the npm package carry the new license together with the Edition and License Key Terms (`EDITION-TERMS.md`), both shipped in the tarball and published at hicortex.gamaze.com/license; the npm `license` field points at the file. Use stays free within the limits of the free editions, and a paid key raises the limits. Versions released before 0.30.0 keep the license they were released under. (#686)
+
+### Changed — nightly
+
+- **Installs still running the legacy project-grouping domain mode get one clear warning per daemon start and per nightly run.** The warning says no knowledge domains are configured and that re-running the installer moves the install to knowledge domains. The old mode keeps working exactly as before — nothing is migrated, and no default vocabulary is created behind the user's back. (#704)
+
+### Removed — configuration
+
+- **The retired `consolidateMaxLlmCalls` config key no longer sets anything.** A config still carrying the key gets the existing removed-key warning at boot and on every nightly run, naming `nightlyLlmCallBudget` as the key to use; the budget itself is unchanged. (#704)
+
+### Fixed — state locks
+
+- **A lock file that cannot be created no longer counts as a held lock.** When a full disk, a read-only or unwritable directory, or descriptor exhaustion stopped the single-flight lock file from being created, the lock reported success and the nightly capture, the license check-in and the state writer ran without mutual exclusion. The lock now fails with the error code and path. The nightly capture and the maintenance commands skip the run and print the cause; the check-in and license commands report it and change nothing; the state writer still writes, and says the lock was unavailable rather than busy. A state directory that vanishes mid-acquire is recreated and retried once. (#822)
+- **A lock hold released and re-acquired by the same process is no longer mistaken for the old hold when a reclaimer re-checks the lock file.** The re-check compared the file's inode and modification time, which repeat on filesystems that reuse inode numbers (e.g. ext4) when the re-acquire lands within a few milliseconds, so the fresh hold could be removed. Each hold now records a per-hold random token beside the process id, and the re-check compares it too. Older lock files holding only a process id are still read and reclaimed as before. (#814)
+
+- **Releasing a state lock now removes the lock file only if it still holds that hold's own token.** A holder whose lock had been reclaimed after it went stale no longer deletes the reclaimer's live lock when it finishes. The reclaim itself (re-check, remove, re-create) now runs under a short-lived guard file next to the lock, which narrows the window in which two reclaimers could both pass the re-check; a dead-guard break can still race (see the known residuals in the source header). A guard left behind by a crashed process is broken at the next contention; a live process paused for more than 5 seconds inside the reclaim can still be overtaken. A process still running an older version keeps the old unconditional release until it restarts. (#819)
+
+## [0.29.10] — 2026-12-04
+
+### Changed — server
+
+- **Access token required for non-loopback connections.** Requests to `localhost`, `127.0.0.1` or `::1` need no token; any other address, including the machine's own hostname, does. Get the token from `hicortex status`; set it on a client with `init --token-file <file>`.
+- **Console behind a proxy: add its origin to `corsAllowedOrigins`.** Writes from unlisted origins are rejected.
+
 ## [0.29.9] — 2026-12-02
 
 ### Changed — nightly

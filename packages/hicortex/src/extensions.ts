@@ -1,18 +1,18 @@
 /**
  * Extension interfaces + default implementations.
  *
- * Originally the seam for the OSS/Pro split (Pro retired in #122 — the
- * product is fully featured for everyone). The interfaces and the
- * setExtensions() override hook remain so alternative implementations can
- * still be swapped in (tests, future experiments).
+ * The interfaces and the setExtensions() override hook let alternative
+ * implementations be swapped in (tests, future experiments). Historically
+ * the seam for the OSS/Pro split — Pro retired in #122 (the product is
+ * fully featured for everyone) and the default selector was restored into
+ * core in #123.
  *
  *   LessonSelector — lesson selection sites:
  *     learnings-identity.ts:fetchLessonsIdentity (CC SessionStart hook),
  *     index.ts:before_agent_start (OC in-process plugin).
  *     The default is the domain-aware scoring selector (lesson-selection.ts):
  *     ranks lessons by project match + domain affinity + recency +
- *     base_strength + access affinity, with prefix-based dedup. Restored
- *     into core in #123 after being deleted with the Pro loader in #122.
+ *     base_strength + access affinity, with prefix-based dedup.
  *
  *   PromptStrategy — prompts.ts exports three pure functions
  *     (distillation, reflection, importanceScoring). The strategy bundles
@@ -20,8 +20,7 @@
  *     cannot silently fail when the consumer parses it with the wrong shape.
  *
  * NOT in this file (deliberately deferred):
- *   - ContextAssembler — over-abstracted; the real seam is buildProjectContext
- *     in claude-md.ts, not the whole assembler. Will add when needed.
+ *   - ContextAssembler — over-abstracted; no current need.
  *   - LessonValidator — speculative; no validation exists today.
  */
 
@@ -113,7 +112,7 @@ export const defaultLessonSelector: LessonSelector = domainAwareLessonSelector;
 // ---------------------------------------------------------------------------
 
 /** Output schema produced by the reflection prompt and consumed by consolidate.ts. */
-export interface ReflectionLesson {
+interface ReflectionLesson {
   lesson: string;
   type: "reinforce" | "correct" | "principle" | string;
   project: string;

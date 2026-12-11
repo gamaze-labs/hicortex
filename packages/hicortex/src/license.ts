@@ -13,6 +13,7 @@
 
 import { loadState } from "./state.js";
 import type { LicenseInfo } from "./types.js";
+import { fetchNoRedirect } from "./request.js";
 
 const VALIDATE_URL = "https://hicortex.gamaze.com/api/validate";
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -38,6 +39,9 @@ const FREE_LICENSE: LicenseInfo = {
 export async function validateLicense(
   key: string | undefined,
   stateDir: string,
+  /** #752's test seam: the check runs against a loopback listener; the
+   *  default is the service's own address, unchanged. */
+  url: string = VALIDATE_URL,
 ): Promise<LicenseInfo> {
   // No key = free tier
   if (!key) return FREE_LICENSE;
@@ -48,7 +52,7 @@ export async function validateLicense(
   }
 
   try {
-    const resp = await fetch(VALIDATE_URL, {
+    const resp = await fetchNoRedirect(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ key }),

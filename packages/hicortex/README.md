@@ -8,7 +8,7 @@ Hicortex is shared long-term memory for AI agents. Install once, and every agent
 
 **Install — one command, ~2 minutes:** `npx @gamaze/hicortex init`
 
-Self-hosted: raw sessions never leave your machine. Zero LLM calls at recall. Free for personal use.
+Self-hosted: raw sessions never leave your machine. Zero LLM calls at recall. Free to start.
 
 **Website:** [hicortex.gamaze.com](https://hicortex.gamaze.com) · **Docs:** [hicortex.gamaze.com/docs](https://hicortex.gamaze.com/docs/)
 
@@ -108,6 +108,7 @@ Bare top-level keys (`"serverUrl": …` at the root of `openclaw.json`) still wo
 Beside the shared pool, a server can hold any number of **private memory pools** — a space each for a team, a client, a project. This is the single confidential circle of earlier releases generalized. A space is one entry in the `spaces` map of `~/.hicortex/config.json`: a member list (agent ids), optional workspace-path patterns, an optional per-space model, and an optional privacy line for reflection. An install that configures nothing stays exactly as before; an existing confidential-circle install materializes a pre-configured `confidential` space.
 
 - **Capture** stamps every delivery with one space — path patterns first, then member lists in config order, then the confidential-marker arm; no match → shared.
+- **Patterns and worktrees:** backfill-spaces re-assigns stored memories by their main-project path; set patterns on the main project, not on a worktree folder. (A session in a linked git worktree is captured under its main project's path.)
 - **Reads** resolve the requester's `agent` id on the server: an agent sees the shared pool plus the spaces it belongs to, nothing else. Other spaces' rows are omitted from lists and answer 404 on fetch; MCP tools (which carry no requester identity) stay shared-only — the tools that change or delete a memory too, a memory outside the shared pool answering exactly as an unknown id. The wire never carries a space list — visibility is server-side state, never client-declared.
 - **Nightly consolidation** is space-pure: scoring, reflection, linking, dedup and queue drainage never mix two spaces, and each space's model is its own explicit config — the main model never touches non-shared text.
 - **Archive** freezes a space without deleting it: its memories stay exactly as they are but are invisible to every agent, it takes no part in consolidation, claims nothing on intake, and does not count against the space limit; **unarchive** restores everything. Delete stays the deliberate end state — move the memories to the shared pool, or delete them; both take a backup first.
@@ -319,8 +320,8 @@ Config at `~/.hicortex/config.json`. Created by `init`. Key options:
 | `llmProbeTtlMs` | How long the daemon caches a `/distill` probe outcome (default 300000 = 5 min). A healthy capture cadence pays at most one probe per window; a dead endpoint turns into fast cached 503s instead of every request paying the probe timeout. |
 | `llmSingleFlight` | **Serialized LLM calls — default `true`.** At most ONE request in flight per endpoint at any moment, across every process (the daemon distilling concurrent captures, the nightly consolidating, CLI backfills take turns via a per-endpoint lock file). One Hicortex server is several callers at once, and local single-user model servers (a Mac mini or laptop serving one big-context model) can stall or crash — taking the machine with them — under two concurrent large requests. Queued calls wait their turn; batches run back-to-back. **Set `false` if your endpoint is a beefy multi-tenant service that parallelizes well and you want faster consolidation** — you opt into responsibility for the endpoint's concurrency safety. |
 | `authToken` | Bearer token for endpoint auth. Generated on first `init` in server mode. Find the active token with `hicortex status` or in `~/.hicortex/config.json`. |
-| `corsAllowedOrigins` | Browser origins allowed to read cross-origin responses, e.g. `["https://ui.example.com"]`. **Empty by default** — the server sends no `Access-Control-Allow-Origin` and never `Allow-Credentials`, so no external web page can read its data. The bundled `/viz` and `/dashboard` pages are same-origin and need no entry. |
-| `licenseKey` | Commercial license key (optional; for display in `hicortex status`) |
+| `corsAllowedOrigins` | Browser origins allowed to read cross-origin responses, e.g. `["https://ui.example.com"]` — and the page origins allowed to WRITE. The server refuses a write caused by a page on another origin; an origin in this list is the one way across. **Empty by default** — the server sends no `Access-Control-Allow-Origin` and never `Allow-Credentials`, so no external web page can read its data. The bundled `/viz` and `/dashboard` pages are same-origin and need no entry, and a console whose pages and requests share one origin — also behind a proxy — needs nothing either. |
+| `licenseKey` | The license key (`hck-…`), written by `hicortex license key <key>` — enter it with the command, not by hand. Absent: the Community edition. See [Editions and limits](#editions-and-limits) |
 | `backupRetention` | How many of the newest backup artifacts (`hicortex-*.tar.gz`) the backup dir keeps after each successful write (default: 7; `0` keeps all). See [Backups](#backups) |
 | _env_ `HICORTEX_DISTILL_BODY_LIMIT_MB` | Environment override for the `/distill` body limit — **wins over the `distillBodyLimitMb` config key in every mode** (that is the point: a deployment operator pins it so tenant-writable config cannot raise it). Unset = config/default applies. |
 | _env_ `HICORTEX_MEMORY_CAP` | Environment override for the memory soft cap — a **positive** value wins over the `memorySoftCap` config key in every mode; `0`/negative/malformed fall through to the config key, then the 10000 default (an env can pin a cap, never disable one — config `memorySoftCap: 0` still disables when the env is unset). Mode-agnostic operator knob: nightly eviction, the dashboard-snapshot capacity stamp, and the live dashboard gauge all resolve through the same resolver, so the enforced and displayed caps can never disagree. Drives `nightly --evict-only` the same way. |
@@ -343,7 +344,7 @@ Config at `~/.hicortex/config.json`. Created by `init`. Key options:
 | `consolidationHours` | Hours (0–23, local) for the scheduled nightly — the full **consolidation** nightly (capture + distill + score + reflect + link) on server/co-located machines, the **capture-only** nightly (`nightly --capture-only`) on clients. Server default `[10, 22]`: the 22:00 evening slot distills the day's sessions the same day; the 10:00 morning slot catches the night's and the previous evening's tail. Client default `[8, 20]` — two hours ahead of the server's default drains, so the day's sessions are distilled the same evening. Setting the key moves both roles' slots; `hicortex doctor` reports whether the schedule is in place |
 | `timerJitterSeconds` | Max random delay (seconds) added to **generated** consolidation timers (#256), so a fleet doesn't all fire on the same minute (thundering-herd → LLM-backend contention). systemd: a single `RandomizedDelaySec=<n>`; launchd has no native equivalent so a per-install randomized `Minute` offset is baked into every `StartCalendarInterval` dict (sub-60s values no-op on launchd). Default `3600` (≈±30 min spread on the 2-slot/day cadence); `0` disables. Affects timers on the next `init` (re-init rewrites the unit files; installs that don't re-init keep their existing timers) |
 | `nightlyTimeBudgetMinutes` | The ONE wall-clock budget (minutes) for a nightly run: capture and every consolidation stage share one cooperative deadline, checked at safe boundaries (capture segments, stage boundaries, item loops, the merge zone). A run whose deadline fires reports consolidation `deferred` and resumes from its cursors next run — no work lost, none redone. Default `240`; `0`/invalid → default (a deadline always exists — there is no "off"). The systemd unit's `TimeoutStartSec` is derived from this (+60 min slack) at `init` |
-| `nightlyLlmCallBudget` | The ONE per-run ceiling on LLM calls across the whole pipeline. Consumed in run order — a stage that exhausts it defers its remainder via its cursor. Bounds money/load independent of latency: a fast metered or capacity-limited endpoint permits thousands of calls inside the wall-clock budget, so time alone cannot protect it. Default `5000`; `0`/invalid → default. `consolidateMaxLlmCalls` is a **deprecated alias** (honored one release when the new key is absent — rename it) |
+| `nightlyLlmCallBudget` | The ONE per-run ceiling on LLM calls across the whole pipeline. Consumed in run order — a stage that exhausts it defers its remainder via its cursor. Bounds money/load independent of latency: a fast metered or capacity-limited endpoint permits thousands of calls inside the wall-clock budget, so time alone cannot protect it. Default `5000`; `0`/invalid → default |
 | `memorySoftCap` | Soft cap on the memory corpus (default 10000). When the corpus exceeds this, the nightly's capacity-eviction stage removes the lowest-`effectiveStrength` memories (ties broken by oldest access) until under the cap — the active forgetting mechanism that bounds DB size, vector-index RAM, and consolidation workload. `0` disables eviction (indefinite growth — the pre-#245 behaviour). The evicted tail is cold by construction (effectiveStrength is the same decay-weighted score the recall ranker uses, so these were not surfacing in the top-k anyway). At 10K memories the load + JS sort is <100 ms |
 | `updateChannel` | Release channel pinned into the generated daemon/timer ExecStart for **npx-thin** installs (global-binary installs use the absolute binary and are unaffected). A dist-tag (`"rc"`, `"next"`) or an exact version (`"0.17.1"`). E.g. `"rc"` → the timer runs `npx -y @gamaze/hicortex@rc nightly`, so the host tracks the rc dist-tag (an internal fleet can ride rc through a pre-promotion soak). Validated as `[\w.\-]+` (rejects anything that'd break the unit/plist templates). Absent → auto-detect (bare on `latest`, else `@next`). (0.17.1) |
 | `nightlyHour` | **Deprecated (0.17) single-slot fallback.** Local hour (0–23) honoured only when `consolidationHours` is absent — yields one daily consolidation slot at that hour (preserves the pre-0.17 "one daily job" intent). New installs should use `consolidationHours` |
@@ -370,7 +371,7 @@ Full docs: [hicortex.gamaze.com/docs/configuration.html](https://hicortex.gamaze
 | `/recent` | GET | Yes | Recent memories, queryless recall (renamed from `/context` in 0.12) |
 | `/identity` | GET / PUT | Yes | Standing [identity layer](#identity-layer): read all sections / partial-upsert named sections. `?agent=<id>` selects a [per-agent scope](#per-agent-identity-013) (server resolves override/global/off + merge); invalid id → 400. Recall-style query params on GET → 400 (use `/recent`). (`/context` remains as a backcompat alias.) The web edit surface is the dashboard's Customization drawer (`/dashboard`). |
 | `/learnings` | GET | Yes | Learnings + memory index (used by CC SessionStart hook). `/lessons` is a backcompat alias for the same handler |
-| `/ingest` | POST | Yes | Legacy: accept a single pre-distilled memory from older clients |
+| `/ingest` | POST | Yes | Explicit write: accept a single pre-distilled memory (backs `hicortex_ingest`; `/distill` is the session-capture path) |
 | `/update` / `/delete` | POST | Yes | Update a memory (re-embeds on content change) / permanently delete one and its links |
 | `/enrich` | POST | Yes | Corroborate a memory — bumps corroboration + base strength (never the recall use/exposure counters) |
 | `/index` | GET | Yes | Knowledge domain index |
@@ -382,11 +383,41 @@ Full docs: [hicortex.gamaze.com/docs/configuration.html](https://hicortex.gamaze
 | `/sse` | GET | Yes | MCP SSE stream for agent connections |
 | `/messages` | POST | Yes | MCP message endpoint |
 
+## Editions and limits
+
+The edition an installation runs in is set by the license key it finds, or by the absence of one. Editions differ by limits only — every feature is in every edition.
+
+| Edition | Spaces |
+|---|---|
+| Community (no key) | the default space only |
+| Registered (a free key) | 2 |
+| Business | unlimited |
+
+An agent is each project, folder, or repository an agent works in, whichever harness runs it; separate sessions count once. **Agents are counted, not limited:** an agent counts as active for 30 days after it last captured, and no capture is refused for the agent count. **Only adding spaces is limited.** Reading, search, editing, deleting, and export are never limited, and nothing that has become a memory — or has been accepted into the capture queue — is ever deleted.
+
+**A free key.** Register with your email on the Hicortex website, then enter the key:
+
+```bash
+npx @gamaze/hicortex license key hck-…
+```
+
+The first use of a free key starts a trial of the Business edition for 30 days; afterwards the Registered limits apply. The software confirms the key online about once a day; when it cannot reach the service, nothing changes. `hicortex license show` prints the edition, the limits, and how long the license is valid.
+
+**Offline.** An air-gapped installation enters a signed license with `hicortex license import <file>` (or the token as the argument). The license is stored in `~/.hicortex/lease.json` — keep a copy of that file, because the backup archive does not include it.
+
+**Existing installations.** The first start on 0.30 opens a window of 30 days in which nothing is refused and no space limit is shown; the console, `hicortex status`, and `hicortex doctor` name the date it ends. Register a free key before then and nothing changes for you. At the end of the window, an installation without a key runs as Community.
+
+**When the space limit is reached.** Creating or unarchiving a space beyond the cap is refused with an error naming the limit; existing spaces keep working. Agents are counted, not limited: the console, `hicortex status` and `hicortex doctor` show how many agents captured in the last 30 days, and no capture is refused for the agent count.
+
+**Accepting the license.** New installations accept the license by installing. An existing installation — upgraded automatically or by hand — keeps working and records its acceptance with `hicortex license accept` or the console's Accept button. Until then 0.30 keeps working: capture and recall run and nothing pauses. To decline, run `hicortex stay-on-029`: it returns the installation to the newest 0.29 release, which keeps the license it was released under.
+
 ## License
 
-**Personal and noncommercial use is free** under the [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0). Commercial use (for-profit businesses, client work, revenue-generating products) requires a per-seat license — see [hicortex.gamaze.com](https://hicortex.gamaze.com).
+Hicortex is **source available** under the [Hicortex License 1.0](https://hicortex.gamaze.com/license), together with the Edition and License Key Terms; both texts ship with the package (`LICENSE` and `EDITION-TERMS.md`) and are published at [hicortex.gamaze.com/license](https://hicortex.gamaze.com/license).
 
-Versions ≤ 0.7.1 published to npm remain MIT-licensed.
+Use is free within the limits of the free editions: without a key, the default space; with a free key (register with your email), two spaces and 30 days of the Business edition to start. A paid Business key raises the limits — unlimited spaces. Agents are counted, not limited. Building Hicortex into a product or service provided to others requires a separate commercial license.
+
+Versions released before 0.30.0 keep the license they were released under; versions ≤ 0.7.1 published to npm remain MIT-licensed.
 
 ## Uninstall
 
@@ -404,7 +435,7 @@ Optional config (add to plugin entry in `~/.openclaw/openclaw.json`):
 | Field | Default | Description |
 |-------|---------|-------------|
 | `serverUrl` | `http://127.0.0.1:8787` | Hicortex server URL. Change for remote servers. |
-| `authToken` | _(none)_ | Bearer token. Localhost bypasses auth; required for remote servers. Get the token from `hicortex status` on the server. |
+| `authToken` | _(none)_ | Bearer token. Not needed when the browser or program addresses the server as `localhost` or a loopback address; addressed through a machine name — also on the same machine, also through a proxy that forwards the public name — it is asked for. Get the token from `hicortex status` on the server. |
 | `defaultProject` | _(none)_ | Project name sent on recall, search, recent, and ingest whenever the gateway supplies no project (Hermes `default_project` parity). |
 | `recallLimit` | `8` | Max memories per recall on the pre-0.14 `/search` fallback. The pushed recall index is sized by the server's release-managed calibration — the server accepts no client limit. |
 | `scaffoldDeadMan` | `true` | Auto-scaffold the dead-man identity-guard line into the agent workspace bootstrap (`BOOTSTRAP.md`) at startup. Set `false` to disable the write and any file creation entirely. |
@@ -475,18 +506,18 @@ npx @gamaze/hicortex backup --stdout > save.tar.gz
 # 2. Extract it:
 mkdir /tmp/restore && tar xzf save.tar.gz -C /tmp/restore
 # 3. Drop the snapshot into place + restore the identity/state files.
-#    IMPORTANT: restore the DB to the path the server ACTUALLY uses — check
-#    `hicortex status` for the resolved DB path. It is ~/.hicortex/hicortex.db
-#    by default, BUT if you set HICORTEX_DB_PATH or run a hosted tenant (where
-#    the DB lives at /data/hicortex.db), restore there instead:
+#    ONE place per file: the database at the path the server ACTUALLY uses
+#    (check `hicortex status` for the resolved DB path — it is
+#    ~/.hicortex/hicortex.db by default, BUT if you set HICORTEX_DB_PATH or
+#    run a hosted tenant, where the DB lives at /data/hicortex.db, restore
+#    there instead); identity, state and capture cursors in the Hicortex home
+#    (whatever HICORTEX_HOME names — ~/.hicortex is the default; the same
+#    home the configuration lives in, never beside a relocated database):
 DB=~/.hicortex/hicortex.db          # ← verify with `hicortex status`
 cp /tmp/restore/hicortex.db "$DB"
-cp -r /tmp/restore/identity/* "$(dirname "$DB")/identity/" 2>/dev/null || \
-  cp -r /tmp/restore/identity/* ~/.hicortex/identity/
-cp /tmp/restore/state.json "$(dirname "$DB")/state.json" 2>/dev/null || \
-  cp /tmp/restore/state.json ~/.hicortex/state.json
-cp /tmp/restore/capture-cursors.json "$(dirname "$DB")/capture-cursors.json" 2>/dev/null || \
-  cp /tmp/restore/capture-cursors.json ~/.hicortex/capture-cursors.json
+cp -r /tmp/restore/identity/* ~/.hicortex/identity/
+cp /tmp/restore/state.json ~/.hicortex/state.json
+cp /tmp/restore/capture-cursors.json ~/.hicortex/capture-cursors.json
 # 4. Restart the server and verify (hicortex status).
 ```
 

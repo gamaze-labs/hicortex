@@ -705,7 +705,7 @@ def test_client_recall_calls_use_short_timeout(monkeypatch):
     c = HicortexClient("http://example:8787")
     seen = []
 
-    def fake_request(method, url, data=None, timeout=None):
+    def fake_request(method, url, data=None, timeout=None, follow_redirects=False):
         seen.append({"method": method, "url": url, "data": data, "timeout": timeout})
         return 200, {}
 
@@ -962,6 +962,31 @@ def test_cleartext_warning_silent_when_any_condition_missing(caplog, reset_clear
     assert _warning_records(caplog, client_mod.__name__) == []
 
 
+def test_cleartext_warning_names_the_origin_only(caplog, reset_cleartext_warn):
+    """The ONE other place this client says the configured address — the
+    cleartext warning — names its ORIGIN only (same rule as the refusal,
+    #752). The configuration stores the address verbatim and validates
+    nothing, so the raw value can carry a path, a query or a user:password@
+    part; a secret hidden there must not reach the log. The warning fires in
+    the constructor, so no request is made — userinfo rides this test."""
+    from hicortex import client as client_mod
+    from hicortex.client import HicortexClient
+
+    with caplog.at_level(logging.WARNING, logger=client_mod.__name__):
+        HicortexClient(
+            "http://user:userinfo-MARK@memory-server:8787/path-MARK?token=query-MARK#frag-MARK",
+            auth_token="hctx-secret",
+        )
+
+    warns = _warning_records(caplog, client_mod.__name__)
+    assert len(warns) == 1
+    msg = warns[0].getMessage()
+    for mark in ("path-MARK", "query-MARK", "userinfo-MARK", "frag-MARK", "user:", "hctx-secret"):
+        assert mark not in msg, mark
+    assert "http://memory-server:8787" in msg  # actionable: the origin
+    assert "cleartext" in msg.lower() and "https" in msg
+
+
 def _redirect(url: str, location: str):
     """Run urllib's redirect machinery by hand: build a GET request carrying an
     Authorization header, then ask the handler what the follow-up request is."""
@@ -981,28 +1006,40 @@ def _redirect(url: str, location: str):
     )
 
 
-def test_redirect_strips_authorization_cross_host():
-    """A redirect to a DIFFERENT origin must not carry the bearer token
-    (urllib's default handler forwards it — only content headers are dropped)."""
-    new_req = _redirect(
-        "http://memory-server:8787/search", "https://evil.example/steal"
+def _refuse(url: str, location: str):
+    """Run the REFUSING redirect handler's machinery by hand (#752 part B):
+    whatever 3xx arrives, it must hand back no follow-up request at all — so
+    urllib raises and the client turns that into its own failure. Nothing is
+    carried onward: no method, no headers, no Authorization, no body."""
+    import email.message
+    import urllib.request
+    from hicortex.client import _RefusingRedirectHandler
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": "Bearer hctx-secret",
+            "Accept": "application/json",
+        },
     )
-    assert new_req is not None
-    assert new_req.full_url == "https://evil.example/steal"
-    assert "Authorization" not in new_req.headers
-    assert "Authorization" not in new_req.unredirected_hdrs
-    assert new_req.headers.get("Accept") == "application/json"  # other headers survive
+    return _RefusingRedirectHandler().redirect_request(
+        req, None, 302, "Found", email.message.Message(), location
+    )
 
 
-def test_redirect_keeps_authorization_same_origin():
-    """Same origin (host + port, default-port-normalized) keeps the token —
-    routine same-server redirects (path changes, trailing slash) must still
-    authenticate."""
-    new_req = _redirect(
+def test_redirect_refused_cross_host():
+    """#752 part B: a redirect to a DIFFERENT origin is refused — the handler
+    hands back no follow-up request, so nothing (least of all the bearer
+    token) is carried onward."""
+    assert _refuse("http://memory-server:8787/search", "https://evil.example/steal") is None
+
+
+def test_redirect_refused_same_origin():
+    """#752 part B: a SAME-origin redirect is refused too — no call site of
+    this plugin has a same-origin redirect story, and one rule beats two."""
+    assert _refuse(
         "http://memory-server:8787/search", "http://memory-server:8787/search?q=x"
-    )
-    assert new_req is not None
-    assert new_req.headers.get("Authorization") == "Bearer hctx-secret"
+    ) is None
 
 
 def test_redirect_cross_port_treated_as_cross_origin():
@@ -1023,96 +1060,6 @@ def test_redirect_default_port_normalization_is_not_a_strip():
     assert new_req.headers.get("Authorization") == "Bearer hctx-secret"
 
 
-def test_client_end_to_end_strips_auth_on_cross_origin_redirect():
-    """The client's HTTP path must actually USE the stripping handler (not plain
-    urlopen): through a real redirect chain (A:302 → B, different port =
-    different origin) the token reaches A but never B."""
-    import http.server
-    import threading
-    from hicortex.client import HicortexClient
-
-    seen = {}
-
-    class _Base(http.server.BaseHTTPRequestHandler):
-        def _json(self, status: int) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"results": []}')
-
-        def log_message(self, *a):
-            pass
-
-    class B(_Base):
-        def do_GET(self):  # noqa: N802 — BaseHTTPRequestHandler API
-            seen["b"] = self.headers.get("Authorization")
-            self._json(200)
-
-    sb = http.server.HTTPServer(("127.0.0.1", 0), B)
-    port_b = sb.server_address[1]
-
-    class A(_Base):
-        def do_GET(self):  # noqa: N802
-            seen["a"] = self.headers.get("Authorization")
-            self.send_response(302)
-            self.send_header("Location", f"http://127.0.0.1:{port_b}/landed")
-            self.end_headers()
-
-    sa = http.server.HTTPServer(("127.0.0.1", 0), A)
-    for s in (sa, sb):
-        threading.Thread(target=s.serve_forever, daemon=True).start()
-    try:
-        c = HicortexClient(f"http://127.0.0.1:{sa.server_address[1]}", timeout=5.0)
-        # Simulate a non-loopback config (the constructor nulls the token on
-        # loopback hosts): inject it post-construction so the header is on the
-        # wire — the thing a redirect could leak.
-        c.auth_token = "hctx-integration"
-        c.search("q")
-    finally:
-        for s in (sa, sb):
-            s.shutdown()
-            s.server_close()
-
-    assert seen["a"] == "Bearer hctx-integration"   # reached the origin
-    assert seen["b"] is None                        # never forwarded onward
-
-
-def test_client_end_to_end_keeps_auth_on_same_origin_redirect():
-    """The legitimate case still authenticates: a same-server redirect (path
-    change) carries the token on the follow-up request."""
-    import http.server
-    import threading
-    from hicortex.client import HicortexClient
-
-    seen = {}
-
-    class S(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802 — BaseHTTPRequestHandler API
-            if self.path == "/start":
-                self.send_response(302)
-                self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/search")
-                self.end_headers()
-                return
-            seen["landed"] = self.headers.get("Authorization")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"results": []}')
-
-        def log_message(self, *a):
-            pass
-
-    srv = http.server.HTTPServer(("127.0.0.1", 0), S)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        c = HicortexClient(f"http://127.0.0.1:{srv.server_address[1]}", timeout=5.0)
-        c.auth_token = "hctx-integration"
-        c.search("q")
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-    assert seen["landed"] == "Bearer hctx-integration"
 
 
 # --------------------------------------------------------------------------- #
@@ -1214,6 +1161,392 @@ def test_rostered_profile_sees_confidential_rows_nonrostered_does_not():
     hits_out = json.loads(p_out.handle_tool_call("hicortex_search", {"query": "portfolio"}))
     assert hits_out == []
     assert outsider.search_agents == ["someone-else"]
+
+
+# --------------------------------------------------------------------------- #
+# #752 part B — a redirect is refused by the Hermes client. The rule, the same
+# as everywhere else: ONLY health() follows. The rig is the design check's
+# probe shape: two loopback listeners the test starts on 127.0.0.1 and closes
+# before it ends — the first answers the status with a Location pointing at
+# the second; the second records anything it ever receives. The Location
+# carries a MARKED string in its query: it must appear in no error, no
+# message and no line the test captures from the logger (the Location is
+# chosen by whoever answered and is never ours to repeat).
+# --------------------------------------------------------------------------- #
+_REDIRECT_MARK = "location-payload-752b"
+
+
+class _RedirectRig:
+    """First listener answers `status` + Location(second + mark); the second
+    records every sighting (method, Authorization, body length)."""
+
+    def __init__(self, status: int, same_origin: bool = False):
+        import http.server
+        import threading
+
+        self.status = status
+        self.sightings: list = []
+        self.first_calls: list = []
+
+        rig = self
+
+        class Second(http.server.BaseHTTPRequestHandler):
+            def _record(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                rig.sightings.append(
+                    {
+                        "method": self.command,
+                        "authorization": self.headers.get("Authorization"),
+                        "body": body,
+                    }
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok": true, "results": [], "lessons": [], "index": {}}')
+
+            do_GET = do_POST = do_PUT = _record
+
+            def log_message(self, *a):
+                pass
+
+        self._second = http.server.HTTPServer(("127.0.0.1", 0), Second)
+        port_b = self._second.server_address[1]
+        self.second_url = f"http://127.0.0.1:{port_b}"
+        target = self.second_url if not same_origin else None
+
+        class First(http.server.BaseHTTPRequestHandler):
+            def _record(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                rig.first_calls.append(
+                    {
+                        "method": self.command,
+                        "authorization": self.headers.get("Authorization"),
+                        "body": body,
+                    }
+                )
+                location = target if target is not None else f"http://127.0.0.1:{self.server.server_address[1]}/landed"
+                self.send_response(rig.status)
+                self.send_header("Location", f"{location}/landed?mark={_REDIRECT_MARK}")
+                self.end_headers()
+
+            do_GET = do_POST = do_PUT = _record
+
+            def log_message(self, *a):
+                pass
+
+        self._first = http.server.HTTPServer(("127.0.0.1", 0), First)
+        self.configured = f"http://127.0.0.1:{self._first.server_address[1]}"
+        for srv in (self._first, self._second):
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def client(self):
+        from hicortex.client import HicortexClient
+
+        c = HicortexClient(self.configured, timeout=5.0)
+        # Simulate a non-loopback config (the constructor nulls the token on
+        # loopback hosts): the header must be on the wire for the refusal to
+        # be proven against a real credential ride.
+        c.auth_token = "hctx-integration"
+        return c
+
+    def close(self):
+        for srv in (self._first, self._second):
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_post_redirect_each_status_refused():
+    """POST + 307/308/301/302/303: the second listener receives NOTHING (no
+    method, no Authorization, no body) and the call fails on the plugin's
+    failure path — never a success with a stranger's answer, never a bare 3xx
+    a caller might take for an answer."""
+    import pytest
+    from hicortex.client import HicortexClient
+
+    for status in (307, 308, 301, 302, 303):
+        rig = _RedirectRig(status)
+        try:
+            c = rig.client()
+            with pytest.raises(RuntimeError) as exc:
+                c.ingest("session text", project="p")
+            # The failure names the CONFIGURED address and the status, says
+            # what to do — and never carries the Location.
+            msg = str(exc.value)
+            assert str(status) in msg, status
+            assert rig.configured in msg, status
+            assert "final" in msg, status
+            assert _REDIRECT_MARK not in msg, status
+            assert rig.second_url not in msg, status
+            assert rig.sightings == [], status
+            assert len(rig.first_calls) == 1 and rig.first_calls[0]["method"] == "POST"
+            assert rig.first_calls[0]["authorization"] == "Bearer hctx-integration"
+            assert rig.first_calls[0]["body"], status  # the body really rode
+        finally:
+            rig.close()
+
+
+def test_data_get_redirect_refused():
+    """A data GET is refused too: a followed redirect would hand the caller a
+    stranger's answer as the server's — for lessons and identity, text that
+    is injected into an agent's prompt."""
+    import pytest
+
+    rig = _RedirectRig(302)
+    try:
+        with pytest.raises(RuntimeError):
+            rig.client().search("query")
+        assert rig.sightings == []
+    finally:
+        rig.close()
+
+
+def test_health_follows_redirect():
+    """The ONE exception (the coordinator's ruling, same as the Node side):
+    health() follows — an http→https proxy is a normal deployment, and nothing
+    rides a liveness probe. The answer comes back."""
+    rig = _RedirectRig(302)
+    try:
+        answer = rig.client().health()
+        assert answer.get("ok") is True
+        assert len(rig.sightings) == 1  # the probe landed on the target
+    finally:
+        rig.close()
+
+
+def test_location_value_never_logged(caplog):
+    """The Location is chosen by whoever answered: the marked string appears
+    in NO error, NO message and NO logger line the test can capture."""
+    import logging
+    import pytest
+    from hicortex import client as client_mod
+
+    rig = _RedirectRig(308)
+    try:
+        with caplog.at_level(logging.DEBUG, logger=client_mod.__name__):
+            with pytest.raises(RuntimeError):
+                rig.client().search("query")
+        captured = "\n".join(r.getMessage() for r in caplog.records) + " "
+        captured += str([r.getMessage() for r in caplog.records])
+        assert _REDIRECT_MARK not in captured
+        assert rig.second_url not in captured
+        # The ONE log line names the configured address and the status only.
+        redirect_lines = [
+            r.getMessage() for r in caplog.records if "redirect" in r.getMessage()
+        ]
+        assert len(redirect_lines) == 1
+        assert rig.configured in redirect_lines[0]
+        assert "308" in redirect_lines[0]
+    finally:
+        rig.close()
+
+
+def test_tool_path_redirect_behaves_as_unreachable():
+    """A refused redirect lands on the tool path the plugin already uses for
+    an unreachable server: the tool answers its error surface, carrying the
+    do-this text (address + status) — the same JSON shape a dead server
+    gives, so the agent reads a fixable instruction either way."""
+    import json
+
+    rig = _RedirectRig(302)
+    try:
+        p = _make_provider(rig.client())
+        out = json.loads(p.handle_tool_call("hicortex_search", {"query": "q"}))
+        assert set(out.keys()) == {"error"}
+        assert "302" in out["error"]
+        assert rig.configured in out["error"]
+        assert "final" in out["error"]
+        assert _REDIRECT_MARK not in out["error"]
+        assert rig.sightings == []
+    finally:
+        rig.close()
+
+
+def test_prefetch_redirect_fail_soft_like_unreachable():
+    """The per-turn prefetch stays fail-soft and silent: a refused redirect
+    behaves exactly as an unreachable server — empty string, no raise."""
+    rig = _RedirectRig(307)
+    try:
+        p = _make_provider(rig.client())
+        p._session_router = None  # direct path: no background reset first
+        assert p.prefetch("query", session_id="s-1") == ""
+        assert rig.sightings == []
+    finally:
+        rig.close()
+
+
+def test_client_end_to_end_refuses_cross_origin_redirect():
+    """The client's HTTP path must actually USE the refusing handler: through
+    a real redirect chain (A:302 → B, different port = different origin) the
+    request reaches A with its Authorization header, B receives NOTHING, and
+    the caller gets the plugin's own failure."""
+    import pytest
+
+    rig = _RedirectRig(302)
+    try:
+        with pytest.raises(RuntimeError):
+            rig.client().search("q")
+        assert rig.first_calls[0]["authorization"] == "Bearer hctx-integration"
+        assert rig.sightings == []
+    finally:
+        rig.close()
+
+
+def test_client_end_to_end_health_follows_same_origin_with_auth():
+    """The strip handler still guards the one call that follows: health()
+    through a same-origin redirect keeps authenticating on the follow-up."""
+    import http.server
+    import threading
+    from hicortex.client import HicortexClient
+
+    seen = {}
+
+    class S(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 — BaseHTTPRequestHandler API
+            if self.path == "/health":
+                # Same-origin redirect: /health → /health2 on the same host
+                # and port (a trailing-slash/path fix, the routine case).
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    f"http://127.0.0.1:{self.server.server_address[1]}/health2",
+                )
+                self.end_headers()
+                return
+            seen["landed"] = self.headers.get("Authorization")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok": true}')
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), S)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        c = HicortexClient(f"http://127.0.0.1:{srv.server_address[1]}", timeout=5.0)
+        c.auth_token = "hctx-integration"
+        answer = c.health()
+        assert answer.get("ok") is True
+        assert seen.get("landed") == "Bearer hctx-integration"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
+# --------------------------------------------------------------------------- #
+# #752 part B, fix round 1 — a refusal echoes the ORIGIN of the configured
+# address (scheme://host[:port]) and NOTHING else: the configuration stores
+# the address verbatim and validates nothing, so the raw value can carry a
+# path, a query or a user:password@ part — and echoing it would ride a
+# credential hidden there into the log and into the error the tool dispatcher
+# hands back to the model.
+# --------------------------------------------------------------------------- #
+def test_display_origin_drops_everything_but_the_origin():
+    """The helper's unit: userinfo, path, parameters, query and fragment are
+    dropped; the port stays as written; an IPv6 literal keeps its brackets; a
+    value that does not parse is named without being echoed."""
+    from hicortex.client import _display_origin
+
+    assert _display_origin("http://127.0.0.1:8787") == "http://127.0.0.1:8787"
+    assert _display_origin("https://memory.example") == "https://memory.example"
+    # userinfo, path, query, fragment — all dropped.
+    assert (
+        _display_origin("https://user:secret@memory.example:8787/base/path?q=1#frag")
+        == "https://memory.example:8787"
+    )
+    # The port stays AS WRITTEN (an explicit :80 is the operator's spelling).
+    assert _display_origin("http://memory.example:80/x") == "http://memory.example:80"
+    # An IPv6 literal keeps its brackets, or the port would read as part of
+    # the address.
+    assert _display_origin("http://[::1]:8787/x?q=1") == "http://[::1]:8787"
+    # Values that do not parse (a non-numeric port; no netloc at all) are
+    # named by a fixed phrase — nothing of the string is repeated.
+    for bad in ("http://memory.example:notaport/x", "not a url", "http://"):
+        rendered = _display_origin(bad)
+        assert rendered == "the configured server address", bad
+        assert all(part not in rendered for part in bad.split(":"))
+
+
+def test_refusal_echoes_origin_not_path_or_query(caplog):
+    """A configured address carrying a marked PATH and a marked QUERY: on a
+    refused redirect neither mark appears in the exception, in the logged
+    line, or in the tool's error surface — while the scheme, host, port and
+    the status are still named. (A userinfo mark cannot ride this transport:
+    urllib resolves a user@host netloc as one hostname, so such a base never
+    completes a request at all — its echo is pinned by the helper's unit test
+    and by the source pin that BOTH echoes route through _display_origin.)"""
+    import json
+    import logging
+    import inspect
+    import pytest
+    from hicortex import client as client_mod
+    from hicortex.client import HicortexClient
+
+    # The source pin: BOTH echoes — the warning and the RuntimeError — render
+    # through the ONE _display_origin(self.base_url) value; neither names
+    # self.base_url raw.
+    request_source = inspect.getsource(client_mod.HicortexClient._request)
+    assert request_source.count("_display_origin(self.base_url)") == 1
+    assert "self.base_url answered" not in request_source
+    assert request_source.count("shown") >= 3  # computed once, echoed twice
+
+    rig = _RedirectRig(302)
+    try:
+        origin = rig.configured
+        marked_base = f"{origin}/path-mark-752b?base=query-mark-752b"
+        c = HicortexClient(marked_base, timeout=5.0)
+        c.auth_token = "hctx-integration"
+
+        with caplog.at_level(logging.DEBUG, logger=client_mod.__name__):
+            with pytest.raises(RuntimeError) as exc:
+                c.search("query")
+        msg = str(exc.value)
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+
+        for surface in (msg, logged):
+            assert "path-mark-752b" not in surface
+            assert "query-mark-752b" not in surface
+            assert rig.second_url not in surface
+            assert _REDIRECT_MARK not in surface
+        # The ORIGIN and the status are still named, in the error and the line.
+        assert origin in msg and "302" in msg
+        redirect_lines = [
+            r.getMessage() for r in caplog.records if "redirect" in r.getMessage()
+        ]
+        assert len(redirect_lines) == 1
+        assert origin in redirect_lines[0] and "302" in redirect_lines[0]
+
+        # The tool's error surface (what the model sees) — same discipline.
+        c2 = HicortexClient(marked_base, timeout=5.0)
+        c2.auth_token = "hctx-integration"
+        p = _make_provider(c2)
+        out = json.loads(p.handle_tool_call("hicortex_search", {"query": "q"}))
+        assert set(out.keys()) == {"error"}
+        assert "path-mark-752b" not in out["error"]
+        assert "query-mark-752b" not in out["error"]
+        assert origin in out["error"] and "302" in out["error"]
+        assert rig.sightings == []
+    finally:
+        rig.close()
+
+
+def test_refusal_unparseable_address_echoes_nothing():
+    """An address that does not parse is named without being echoed: the
+    helper answers the fixed phrase and repeats nothing of the value."""
+    from hicortex.client import _display_origin
+
+    bad = "http://memory.example:notaport/secret-path?q=secret-query"
+    rendered = _display_origin(bad)
+    assert rendered == "the configured server address"
+    assert "secret-path" not in rendered
+    assert "secret-query" not in rendered
+    assert "notaport" not in rendered
+
 
 
 if __name__ == "__main__":

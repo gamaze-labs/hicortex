@@ -629,11 +629,6 @@ export function configureBm25Fts(overrides?: Partial<Bm25Weights> | null): Bm25W
   return { ...bm25Weights };
 }
 
-/** Current resolved weights (tests + status output). */
-export function getBm25Weights(): Bm25Weights {
-  return { ...bm25Weights };
-}
-
 /**
  * Cap on tokens fed to an FTS5 MATCH expression (#329 CR finding 1a).
  * Quoting made pasted term lists LEGAL queries — and an all-common-tokens AND

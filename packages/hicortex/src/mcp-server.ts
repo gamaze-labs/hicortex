@@ -23,16 +23,20 @@ import { initDb, getStats, resolveDbPath } from "./db.js";
 import { resolveExplicitLlmConfig, applyTierTuningOverlay, LlmClient, findClaudeBinary, claudeCliConfig, type LlmConfig } from "./llm.js";
 import { initFeatures } from "./features.js";
 import { warnIgnoredConfigKeys, readStrictBoolean, readUnitIntervalConfig, readNonNegativeConfig } from "./config-read.js";
+import { warnLegacyProjectGroupingMode } from "./domain-classify.js";
 import { localhostBypassEnabled, writeLocalhostBypassMarker } from "./localhost-bypass.js";
+import { createWriteGuard } from "./request-origin.js";
+import { createDistillHandler } from "./distill-handler.js";
+import { createDaemonHomeIo, decideDaemonHome, migrateDaemonHome, checkFilesBesideDatabase, daemonHomeReportLines, resolveDaemonHomeRoots } from "./daemon-home.js";
 import { checkHostedBoot, shouldEmitBypassWarning } from "./hosted-boot.js";
-import { initTokenBudget, isTokenBudgetExceeded, recordDistillUsage } from "./token-budget.js";
+import { initTokenBudget } from "./token-budget.js";
 import { hicortexHome } from "./paths.js";
 import { DEFAULT_BIND_HOST, DEFAULT_SERVER_PORT } from "./server-defaults.js";
 import { loadState, migrateLegacyState } from "./state.js";
 import { embed, warmEmbedder } from "./embedder.js";
 import * as storage from "./storage.js";
 import { getNeighbors, shortestPath, detectHubs, exportGraph, EXPORT_DEFAULT_LIMIT } from "./graph.js";
-import { createAuthMiddleware, vizHandler, vizVendorHandler, dashboardHandler } from "./viz.js";
+import { createAuthMiddleware, vizHandler, vizVendorHandler, dashboardHandler, createFrameGuard } from "./viz.js";
 import {
   dashboardDataHandler,
   dashboardFieldHandler,
@@ -44,6 +48,9 @@ import {
   dashboardQualityVerdictPutHandler,
   accountHandler,
   accountTokenHandler,
+  licenseAcceptHandler,
+  licenseKeyEntryHandler,
+  licenseKeyClearHandler,
 } from "./dashboard.js";
 import {
   handleIdentityGet,
@@ -54,6 +61,7 @@ import {
   resolveIdentityAgentsConfig,
   migrateIdentityDir,
   type AgentMode,
+  normalizeAgentId,
 } from "./identity-store.js";
 import * as retrieval from "./retrieval.js";
 import * as CALIBRATION from "./calibration.js";
@@ -63,29 +71,20 @@ import { handleRecallIndex, handleMemoryGet, formatMemoryGetText, createRecallRe
 import { labelForType, normalizeMemoryType, ACCEPTED_MEMORY_TYPES } from "./type-labels.js";
 import { publicHealthResponse, detailedHealthResponse, logAndSendInternalError } from "./health.js";
 import { injectSeedLesson } from "./seed-lesson.js";
+import { handleExcludedAdd, handleExcludedGet, handleExcludedRemove, handleExcludedWriteRefusal, readExclusionsFromFile, isExcluded, type ExclusionsRead } from "./exclusions.js";
+import { callerOf, gateCaller, EXCLUDED_EMPTY, type CallerGate } from "./exclusion-gate.js";
 import { buildIdentityToolResult } from "./learnings-identity.js";
-import { extractConversationText, distillSession, detectChunkSize } from "./distiller.js";
-import { countExistingSegment, countExistingSession } from "./dedup.js";
-import {
-  enqueueDistill,
-  countQueuedSegment,
-  countQueuedSession,
-  resolveQueueMode,
-  readQueueStats,
-} from "./distill-queue.js";
+import { readQueueStats } from "./distill-queue.js";
 import {
   checkExplicitMarkTarget,
   applyExplicitMark,
   type ExplicitMarkInput,
 } from "./reconsolidation.js";
-import { redact } from "./redact.js";
-import { recordDistillActivity, type DistillOutcome } from "./capture-health.js";
 import {
   recordRecallPush,
   recordRecallFetch,
   createStandingContextBasis,
 } from "./recall-precision.js";
-import { capturePauseKey, isCapturePaused } from "./capture-pause.js";
 import { canonicalizeProject, parseProjectAliases } from "./project-canonicalize.js";
 import {
   resolveConfidentialAgents,
@@ -98,7 +97,6 @@ import {
   warnIfCircleUnconfigured,
   spaceHoldWarnings,
   confidentialMarkerKeyNote,
-  warnRefusedMarker,
   type ConfidentialPathPattern,
 } from "./classification.js";
 import { ensureAndPersistAgentId, loadConfigStrict, persistConfigUpdates } from "./init.js";
@@ -124,6 +122,26 @@ import {
   type SpaceEntryEcho,
   type SpaceStoredCounts,
 } from "./spaces-api.js";
+import { resolveEditionLimits } from "./editions.js";
+// #688 step 2: the ONE lease read model — the verified-claims input the
+// resolver call sites below consume (null while keyless; never throws).
+import { currentLeaseClaims } from "./lease-store.js";
+// #688 step 4 (PR M): the daily licence check-in — armed after listen, below,
+// and cleared in the shutdown handler. Nothing it does enforces anything.
+import {
+  checkinVersion,
+  defaultCheckinDelay,
+  makeCheckinTransport,
+  readCheckinCounts,
+  runCheckin,
+  scheduleCheckins,
+  readCheckinConfig,
+  type CheckinTimerHandle,
+} from "./checkin-client.js";
+import { ensureEnforcementRecord, enforcementOn } from "./enforcement.js";
+import { resolveCaptureAdmission, agentLimitRefusalText } from "./capture-admission.js";
+import { spacesLimitProjection } from "./spaces-api.js";
+import { gatherLicenseStatus, licenseLimitsState } from "./license-status.js";
 import {
   countSpaceRows,
   restampSpace,
@@ -141,8 +159,8 @@ import {
   type CreateBackupOptions,
   type CreateBackupResult,
 } from "./backup.js";
-import { recordObservedAgentSighting, listObservedAgents } from "./observed-agents.js";
-import { resolveSpaces, knownSpaceIds, spaceOf, spacesForMember, isVisiblePrivacy, hiddenMemoryRefusal, unknownStoredSpaceIds, archivedSpaceIds, archivedSpaceRefusal, activeSpaces, isArchivedSpace, type SpaceDef } from "./spaces.js";
+import { listObservedAgents, recordCaptureSighting, captureSightingId, activeAgentIds } from "./observed-agents.js";
+import { resolveSpaces, knownSpaceIds, spacesForMember, isVisiblePrivacy, hiddenMemoryRefusal, unknownStoredSpaceIds, archivedSpaceIds, archivedSpaceRefusal, activeSpaces, isArchivedSpace, type SpaceDef } from "./spaces.js";
 import type { MemorySearchResult } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -266,19 +284,15 @@ const canonProject = (v: unknown): string | undefined =>
  * (per-agent tokens are the known future fix). Shared by every agent-facing
  * read route below.
  *
- * #642 AC-11 — first-prompt discovery rides the SAME seam (the one place
- * every gated read already passes through): the sanitized agent id is
- * recorded in the observed-agents store, fail-soft (a store hiccup must
- * never break the read — the sighting is advisory, the gate input is not).
- * Only reads carrying `agent` record; membership resolves from the SAME
- * sanitized id that was recorded (spacesForMember re-sanitizes it — an
- * idempotent no-op on an already-sanitized value).
+ * #642 AC-11 — first-prompt discovery used to ride this seam: every gated
+ * read upserted the sanitized agent id into the observed-agents store.
+ * #785 (the owner's ruling) removed that: only folders that actually
+ * CAPTURE count as agents, so a read records nothing — the seam resolves
+ * membership from the SAME sanitized id (spacesForMember re-sanitizes it —
+ * an idempotent no-op on an already-sanitized value) and touches no store.
  */
 const requesterVisibleSpaces = (rawAgent: unknown): Set<string> =>
-  spacesForMember(
-    db ? recordObservedAgentSighting(db, rawAgent) : null,
-    resolvedSpaces,
-  );
+  spacesForMember(normalizeAgentId(rawAgent), resolvedSpaces);
 
 /**
  * #668 — the daemon's live ARCHIVED set, derived from the same module list on
@@ -340,6 +354,21 @@ try {
  * Build the McpServer with all Hicortex tools, one per /sse connection.
  * Exported for tests (protocol-level initialize-result checks, #383).
  */
+// ---------------------------------------------------------------------------
+// #688 step 4 (PR O) — the intake seam's limit line, once per agent per
+// process (a refused agent can send hundreds of segments in one night; the
+// first line says it, the activity rows hold the count).
+// ---------------------------------------------------------------------------
+
+const warnedLimitAgents = new Set<string>();
+
+function warnLimitSkippedAgent(agent: unknown): void {
+  const id = typeof agent === "string" && agent !== "" ? agent : "unknown";
+  if (warnedLimitAgents.has(id)) return;
+  warnedLimitAgents.add(id);
+  console.warn(`[hicortex] event=limit_skipped agent=${id}`);
+}
+
 export function createMcpServer(): McpServer {
   // #383: the initialize-result instructions are the only product-owned
   // guidance passive MCP clients (e.g. Claude Desktop — no hooks, no injected
@@ -435,10 +464,46 @@ export function createMcpServer(): McpServer {
       memory_type: z.enum(["knowledge", "experience", "decisions", "learnings", "fact", "episode", "decision", "lesson"]).optional().describe("Type of memory (default: Experience). Accepted: Knowledge/Experience/Decisions/Learnings (legacy raw enum also accepted, normalized to the canonical term)."),
       corrects: z.string().optional().describe("ID (8-char prefix or full UUID) of an existing memory this one CORRECTS — records a corrected_by link and retracts the old memory (deterministic, no LLM). Mutually exclusive with supersedes."),
       supersedes: z.string().optional().describe("ID (8-char prefix or full UUID) of an existing memory this one SUPERSEDES — records a superseded_by link and marks the old memory superseded (deterministic, no LLM). Mutually exclusive with corrects."),
+      agent: z.string().optional().describe("Attribute this write to an agent id: judged like any delivery, and the sighting is recorded when the write is admitted (the agent then counts as active). Omit for an unattributed manual write."),
     },
-    async ({ content, project, memory_type, corrects, supersedes }) => {
+    async ({ content, project, memory_type, corrects, supersedes, agent }) => {
       if (!db) return { content: [{ type: "text" as const, text: "Hicortex not initialized" }], isError: true };
       try {
+        // #688 step 4 (PR O, fix round 1): the optional agent argument, in
+        // the CAPTURE order — resolve the id, judge, and record the sighting
+        // only when the write is admitted (a sighting recorded first would
+        // put the agent into the active set and admit it at a full cap: the
+        // argument would be a way around the limit). WITHOUT an agent, the
+        // call is what this tool always was — a manual write that records no
+        // sighting and takes no agent slot: admitted below the cap, refused
+        // at it (the manual-write rule), and the refusal records nothing. A
+        // call with exactly the old arguments produces exactly the old result
+        // while the limits are not in force (the transition window, a client
+        // or hosted home).
+        let attributedAgent: string | null = null;
+        if (typeof agent === "string" && agent !== "") {
+          attributedAgent = captureSightingId(null, agent);
+        }
+        const toolAdmission = resolveCaptureAdmission({
+          db: db!,
+          agentId: attributedAgent,
+          manual: attributedAgent === null,
+          readConfig: () => readConfigFile(stateDir),
+        });
+        if (toolAdmission.skip) {
+          return {
+            content: [{
+              type: "text" as const,
+              text: `Not stored: ${agentLimitRefusalText(toolAdmission)}`,
+            }],
+            isError: true,
+          };
+        }
+        // Admitted and attributed: the sighting lands NOW (the agent counts
+        // as active, its window refreshed) — never on a refusal.
+        if (attributedAgent !== null) {
+          recordCaptureSighting(db, null, agent);
+        }
         // #384 explicit mark — validated BEFORE storing (an unknown/ambiguous
         // target fails the whole call; nothing is written).
         if (corrects !== undefined && supersedes !== undefined) {
@@ -1051,6 +1116,58 @@ export function computeSpacesLiveState(
   const rebuilt = buildSpaceLlms(merged, reResolved.spaces, inherited);
   const bundle = carrySpaceLlmClients(prevClients, prevConfigs, rebuilt);
   return { spaces: reResolved.spaces, byId: reResolved.byId, clients: bundle.clients, configs: bundle.configs };
+}
+
+/**
+ * #669: the excluded-list routes' handlers behind their two seams (a fresh
+ * config read, the persisting write) — exported so the daemon mounts the SAME
+ * code a test mounts (the createSpacesAdminRoutes precedent: no mirrored
+ * glue). Reads are per request and writes persist ONLY the `excluded` key, so
+ * a change is in force on the very next /distill, /ingest or client fetch — no
+ * live re-resolve step exists to fail. Entry values never reach the log (a
+ * client's folder name is the very thing being kept private).
+ */
+export function createExcludedRoutes(deps: {
+  /** The list as readers get it (the three-state read: empty / list / unreadable). */
+  readExclusions: () => ExclusionsRead;
+  /** The fresh config for the writers' planners (null = no file). */
+  readConfig: () => Record<string, unknown> | null;
+  persist: (patch: Record<string, unknown>) => Record<string, unknown>;
+}): { get: express.RequestHandler; add: express.RequestHandler; remove: express.RequestHandler } {
+  const write = (verb: "add" | "remove"): express.RequestHandler => (req, res) => {
+    try {
+      // The writers read the list the way the readers do: an unreadable config
+      // is a 503 and a malformed `excluded` a 409 — nothing written, never a
+      // generic 500 from a failed persist.
+      const state = deps.readExclusions();
+      if (!state.ok) {
+        const r = state.reason === "unreadable_config" ? handleExcludedGet(state) : handleExcludedWriteRefusal();
+        res.status(r.status).json(r.body);
+        return;
+      }
+      const fresh = deps.readConfig() ?? {};
+      const r = verb === "add" ? handleExcludedAdd(req.body ?? null, fresh) : handleExcludedRemove(req.body ?? null, fresh);
+      if (r.patch) {
+        deps.persist(r.patch);
+        console.log(`[hicortex] excluded: ${verb} — applied live (persisted to config.json)`);
+      }
+      res.status(r.status).json(r.body);
+    } catch (err) {
+      logAndSendInternalError(res, `excluded/${verb}`, err);
+    }
+  };
+  return {
+    get: (_req, res) => {
+      try {
+        const r = handleExcludedGet(deps.readExclusions());
+        res.status(r.status).json(r.body);
+      } catch (err) {
+        logAndSendInternalError(res, "excluded", err);
+      }
+    },
+    add: write("add"),
+    remove: write("remove"),
+  };
 }
 
 /**
@@ -1691,7 +1808,8 @@ export async function startServer(options: {
   //
   // CR warning 1: the marker is a HOME-level file (like config.json, written by
   // init to HICORTEX_HOME). Read it from hicortexHome() — NOT stateDir, which
-  // is dirname(dbPath) and drifts when HICORTEX_DB_PATH relocates the DB. The
+  // is the database's directory in the conflict outcome (#758) and drifts
+  // when HICORTEX_DB_PATH relocates the DB. The
   // config key hostedMode likewise lives at <hicortexHome>/config.json.
   //
   // Decision logic lives in hosted-boot.ts (pure, unit-tested); the side-effect
@@ -1735,9 +1853,72 @@ export async function startServer(options: {
 
   // Initialize core
   const dbPath = resolveDbPath(options.dbPath);
+  // #758 — the daemon's home is the CONFIGURATION home, also with a
+  // relocated database. One decision, taken here — before anything is read
+  // — with three outcomes (the rules live in daemon-home.ts, pure over an
+  // injected world):
+  //   home     the state directory is the configuration home; when the
+  //            database's directory IS the home (every installation we know
+  //            of) the decision read and wrote nothing and logs no line;
+  //   conflict a configuration or identity file differs in both places and
+  //            no migration has run — this boot runs ENTIRELY on today's
+  //            layout (everything beside the database), all or nothing,
+  //            with a loud warning and the one-command fix;
+  //   migrate  no conflict and something to take over — the state directory
+  //            is the home and the migration runs before anything is read.
+  // stateDir keeps its name: every other use in this file reads the
+  // variable, so the whole daemon follows the decision through this one
+  // assignment.
+  // #758 fix round 5: the two roots are resolved ONCE, here, where the
+  // decision starts — path.resolve first, then the real location when the
+  // root exists — and every arm below receives only these resolved roots:
+  // no environment spelling (a trailing slash, a doubled slash, a "./")
+  // reaches a path comparison or a write.
+  const roots = resolveDaemonHomeRoots(createDaemonHomeIo(hicortexHome()), hicortexHome(), require("node:path").dirname(dbPath));
+  const configurationHome = roots.home;
+  const databaseDir = roots.dbDir;
+  const daemonHomeIo = createDaemonHomeIo(configurationHome);
+  const daemonHomeRecord = loadState(configurationHome).filesBesideDatabase;
+  const daemonHomeDecision = decideDaemonHome({ home: configurationHome, dbDir: databaseDir, record: daemonHomeRecord, io: daemonHomeIo });
+  if (daemonHomeDecision.outcome === "conflict") {
+    stateDir = databaseDir;
+    for (const line of daemonHomeReportLines({ kind: "conflict", files: daemonHomeDecision.files })) console.warn(line);
+  } else {
+    stateDir = configurationHome;
+    if (daemonHomeDecision.outcome === "migrate") {
+      const migration = migrateDaemonHome({ home: configurationHome, dbDir: databaseDir, decision: daemonHomeDecision, io: daemonHomeIo });
+      // A home-side symbolic link refused a copy: a warning, not a log line.
+      for (const line of daemonHomeReportLines({ kind: "migrated", steps: migration.steps.filter((s) => s.kind === "home-link"), completed: migration.completed })) console.warn(line);
+      for (const line of daemonHomeReportLines({ kind: "migrated", steps: migration.steps.filter((s) => s.kind !== "home-link"), completed: migration.completed })) console.log(line);
+    } else if (daemonHomeRecord) {
+      // A later boot: silent leftovers stay silent; a changed or doubled
+      // file warns once per boot; an unknown file is copied once here.
+      const after = checkFilesBesideDatabase({ home: configurationHome, dbDir: databaseDir, record: daemonHomeRecord, io: daemonHomeIo });
+      for (const line of daemonHomeReportLines({ kind: "after-migration", findings: after.findings.filter((f) => f.what === "copied-once") })) console.log(line);
+      for (const line of daemonHomeReportLines({ kind: "after-migration", findings: after.findings.filter((f) => f.what !== "copied-once") })) console.warn(line);
+    }
+  }
+  // #688 step 4 (PR T, fix round 1, ruling B; PR T2 — ONE HOME): the
+  // enforcement TRANSITION record — laid BEFORE the database is opened
+  // (initDb CREATES it, and a brand-new home started by a bare `hicortex
+  // server` must not land in the "only a database" arm and get a window it
+  // must not have), still AFTER the hosted-mode boot gate above (a boot that
+  // gate refuses writes nothing), and BEFORE the listener accepts a request.
+  // The licence family's home is the CONFIGURATION home (never the
+  // database's directory, which a relocated HICORTEX_DB_PATH moves): the
+  // record is written there, and the database's directory is passed only as
+  // the writer's SECOND place — an existence check for a configuration, so
+  // an installation that relocated its database still gets its window;
+  // nothing is ever written there. The function's own read of the mode is
+  // the client gate. Nothing is enforced yet — the record is laid, and a
+  // later pull request's switch reads it.
+  // #758: the writer's second place is the DATABASE'S directory — never the
+  // chosen state directory, which is the configuration home in the conflict-free
+  // outcomes (the existence check must keep finding a relocated install's
+  // configuration beside its database).
+  ensureEnforcementRecord(hicortexHome(), new Date(), { databaseDir });
   console.log(`[hicortex] Initializing database at ${dbPath}`);
   db = initDb(dbPath);
-  stateDir = require("node:path").dirname(dbPath);
 
   // LLM config: explicit config only — no silent harness auto-detection.
   // Named backends (claude-cli, ollama) → immediate config; everything else
@@ -1748,6 +1929,10 @@ export async function startServer(options: {
   // 0.16.8 upgrade guard: per-stage keys are silently ignored now. Warn loudly
   // so a carried-over distill/reflect model doesn't silently downgrade quality.
   warnIgnoredConfigKeys(savedConfig);
+  // Installs whose config predates knowledge domains still run the legacy
+  // project-grouping consolidation. ONE warning per daemon run naming the
+  // fix (re-run init) — the mode itself keeps working, nothing is migrated.
+  warnLegacyProjectGroupingMode(savedConfig);
   // 0.16.2 activation gap: self-heal the agentId provenance field for
   // pre-0.16.2 server installs on first boot after upgrade. The server's own
   // nightly captures its sessions to localhost:8787/distill and needs this id;
@@ -2141,6 +2326,12 @@ export async function startServer(options: {
 
   // Express app
   const app = express();
+  // #786 — the frame guard, FIRST, so every answer the daemon finishes —
+  // the console page, /viz, every answer those pages load from this daemon,
+  // and the stack's own refusals below — carries the two refuse-to-be-framed
+  // headers. The allowlisted vendor bundles are the one exception (the line
+  // is drawn inside the guard, the same predicate the auth exemption uses).
+  app.use(createFrameGuard());
   // #328 item 4: the Content-Length pre-check MUST precede express.json (the
   // parser buffers unauthenticated bodies up to its own limit; refusing the
   // DECLARED oversize first bounds that). See makeContentLengthGate.
@@ -2161,6 +2352,13 @@ export async function startServer(options: {
   // response). The bundled UIs (/viz, /dashboard) are same-origin and need no CORS
   // headers at all; cross-origin access is opt-in per the hosted plan (#110 §2).
   // Must run before auth so allowlisted preflight OPTIONS get their headers.
+  //
+  // #762a — and the same list now also guards WRITES: the write guard below
+  // refuses a write caused by a page on another origin (a browser connects
+  // from loopback, where authentication is skipped, and the two archive
+  // routes are "simple" requests a page may send without asking first), so
+  // the allowlist is the ONE way a page on another origin may write — the
+  // operator names it, exactly as they name it for reading.
   const corsAllowedOrigins = Array.isArray(savedConfig?.corsAllowedOrigins)
     ? (savedConfig!.corsAllowedOrigins as unknown[]).filter((o): o is string => typeof o === "string")
     : [];
@@ -2178,6 +2376,12 @@ export async function startServer(options: {
     }
     next();
   });
+
+  // #762a — the write guard, immediately after the CORS middleware and
+  // before every route and the authentication middleware: a write caused by
+  // a page on another origin is refused here, and nothing downstream of the
+  // guard runs. The rule and its order live in request-origin.ts's header.
+  app.use(createWriteGuard(corsAllowedOrigins));
 
   // Bearer token auth — ALWAYS installed, fail-closed. /health, OPTIONS, and
   // localhost bypass. With no token configured, remote requests are REJECTED
@@ -2235,6 +2439,36 @@ export async function startServer(options: {
     );
   });
 
+  // #833 (PR C of #669): the read-side gate for an EXCLUDED caller. A request
+  // that carries `agent` and/or `workspace_path` (query, or the recall body) is
+  // judged by the one matcher against the one strict list read; an excluded
+  // caller gets the endpoint's own EMPTY answer (never an error that reveals
+  // the exclusion) and nothing is recorded; an unreadable list is a 503 (the
+  // clients are fail-soft and inject nothing). A request carrying neither has
+  // nothing to judge and passes. Returns true when the response was sent.
+  const excludedVerdictOf = (req: express.Request): { verdict: CallerGate; agent: string | undefined } => {
+    const caller = callerOf(req.query, req.body);
+    if (caller.agent === undefined && caller.workspacePath === undefined && caller.workspaceOrigin === undefined) return { verdict: "open", agent: undefined };
+    return { verdict: gateCaller(readExclusionsFromFile(pathJoin(stateDir, "config.json")), caller), agent: caller.agent };
+  };
+  // Parameter validation runs BEFORE the gate on every route, so an excluded
+  // caller's malformed request gets the same 400 a genuine caller's does and the
+  // empty answer only ever replaces what would have been a 200 (or the unknown-id 404).
+  const excludedReadGate = (
+    req: express.Request,
+    res: express.Response,
+    empty: (agent: string | undefined) => void,
+  ): boolean => {
+    const { verdict, agent } = excludedVerdictOf(req);
+    if (verdict === "open") return false;
+    if (verdict === "unreadable") {
+      res.status(503).json({ error: "excluded list unreadable" });
+      return true;
+    }
+    empty(agent);
+    return true;
+  };
+
   // REST /learnings (canonical, #264) + /lessons (alias) — return lessons +
   // memory index for client CLAUDE.md injection. Both routes share ONE handler
   // so the alias can never drift from the canonical shape. The legacy name is
@@ -2244,6 +2478,7 @@ export async function startServer(options: {
   // members only; non-members get today's shape minus those rows.
   const learningsIndexHandler = (req: express.Request, res: express.Response): void => {
     if (!db) { res.status(503).json({ error: "Server not initialized" }); return; }
+    if (excludedReadGate(req, res, () => void res.json(EXCLUDED_EMPTY.learnings()))) return;
     try {
       // #642 AC-5: the visible-SPACE-SET gate (was the #332 boolean) — the
       // requester's resolved membership; lessons of other spaces are omitted.
@@ -2297,6 +2532,21 @@ export async function startServer(options: {
       return;
     }
 
+    // #669 backstop: an excluded agent is never stored, whatever the client
+    // did or did not filter. /ingest carries no workspace path, so only the
+    // agent id can match here. A 200 skip like the capture pause — nothing
+    // stored, no sighting, no embedding.
+    // An unreadable list is a 503 (nothing stored), never "nothing excluded".
+    const excludedRead = readExclusionsFromFile(pathJoin(stateDir, "config.json"));
+    if (!excludedRead.ok) {
+      res.status(503).json({ error: "excluded list unreadable" });
+      return;
+    }
+    if (isExcluded(excludedRead.res, { workspacePath: null, sourceAgent: source_agent })) {
+      res.status(200).json({ skipped: true, excluded: true });
+      return;
+    }
+
     const validTypes = ACCEPTED_MEMORY_TYPES;
     if (memory_type && !validTypes.includes(memory_type)) {
       res.status(400).json({ error: `Invalid memory_type: ${memory_type}` });
@@ -2336,6 +2586,25 @@ export async function startServer(options: {
         res.status(check.httpStatus).json({ error: check.error });
         return;
       }
+    }
+
+    // #688 step 4 (PR O): the capture-admission gate on the manual path —
+    // the agent id is the normalized source_agent; absent, the write is
+    // un-attributable and admitted. The manual-write rule: a direct write
+    // records no sighting (an agent known only through /ingest does not
+    // exist for the count), so this write takes no slot — but at the cap it
+    // is refused, and the refusal records NOTHING (no activity row, no
+    // sighting, no line): a refused manual write stays refused until an
+    // active agent leaves the window. Status 200, the dedup-skip answer's
+    // shape — never a retry.
+    const ingestAdmission = resolveCaptureAdmission({
+      db: db!,
+      agentId: normalizeAgentId(typeof source_agent === "string" ? source_agent : null),
+      readConfig: () => readConfigFile(stateDir),
+    });
+    if (ingestAdmission.skip) {
+      res.status(200).json({ id: null, skipped: true, limit: true, reason: "agent_limit" });
+      return;
     }
 
     // Dedup by source_session (idempotent — skip if already ingested)
@@ -2391,6 +2660,7 @@ export async function startServer(options: {
     if (!db) { res.status(503).json({ error: "Server not initialized" }); return; }
     const query = typeof req.query.query === "string" ? req.query.query.trim() : "";
     if (!query) { res.status(400).json({ error: "Missing 'query'" }); return; }
+    if (excludedReadGate(req, res, () => void res.json(EXCLUDED_EMPTY.results()))) return;
     // No hardcoded default: absent limit → the release-managed calibration
     // default (#408 — was the searchLimit config key).
     const limit = req.query.limit ? Number(req.query.limit) : undefined;
@@ -2449,6 +2719,13 @@ export async function startServer(options: {
   });
   app.post("/recall-index", async (req, res) => {
     if (!db) { res.status(503).json({ error: "Server not initialized" }); return; }
+    // #833: an excluded caller's prompt is never embedded, recorded or answered —
+    // the empty answer comes first, before any recall state is touched.
+    // Validation, the reset branch, the wrapper and short-prompt answers and the
+    // turn counter all run exactly as for any caller (handleRecallIndex); only the
+    // retrieval and every recording are replaced by the empty answer.
+    const gate = excludedVerdictOf(req);
+    if (gate.verdict === "unreadable") { res.status(503).json({ error: "excluded list unreadable" }); return; }
     // Client-pushed project/privacy scoping (F1) rides through to retrieval,
     // which handles the filtered over-fetch itself. The search closure itself
     // lives in recall-index.ts (createRecallRetrieveFn): per-request prompt
@@ -2472,6 +2749,7 @@ export async function startServer(options: {
     const r = await handleRecallIndex(
       {
         db,
+        excluded: gate.verdict === "excluded",
         registry: recallRegistry,
         retrieveFn: factory.retrieveFn,
         options: recallIndexOptions,
@@ -2494,6 +2772,10 @@ export async function startServer(options: {
   // fetch, shared with the MCP hicortex_get path).
   app.get("/memory", (req, res) => {
     if (!db) { res.status(503).json({ error: "Server not initialized" }); return; }
+    // #833: an excluded caller reads the unknown-id answer (no strengthening, no fetch event);
+    // a missing id is the same 400 a genuine caller gets.
+    if (typeof req.query.id !== "string" || !req.query.id) { res.status(400).json({ error: "Missing 'id'" }); return; }
+    if (excludedReadGate(req, res, () => void res.status(404).json({ error: `No memory with id ${typeof req.query.id === "string" ? req.query.id : ""}` }))) return;
     warnDeprecatedPrivacyParamIfPresent(req.query as Record<string, unknown>, "memory");
     // #332: the optional `agent` param is the circle-membership gate — a
     // confidential id fetched by a non-member answers 404 (before any
@@ -2516,6 +2798,7 @@ export async function startServer(options: {
   // REST /recent — recent memories, optionally filtered by project.
   app.get("/recent", (req, res) => {
     if (!db) { res.status(503).json({ error: "Server not initialized" }); return; }
+    if (excludedReadGate(req, res, () => void res.json(EXCLUDED_EMPTY.results()))) return;
     // #567: fold once (blank/non-string → undefined, the old truthiness
     // normalization folded in).
     const project = canonProject(req.query.project);
@@ -2561,6 +2844,11 @@ export async function startServer(options: {
   const identityDir = pathJoin(stateDir, "identity");
 
   app.get("/identity", (req, res) => {
+    // #833: an unreadable list answers 503; an excluded caller's answer is the
+    // empty one ONLY where the genuine handler would have answered 200 (an
+    // invalid agent id or a recall-style query is the same 400 for everyone).
+    const gate = excludedVerdictOf(req);
+    if (gate.verdict === "unreadable") { res.status(503).json({ error: "excluded list unreadable" }); return; }
     try {
       // serveIdentityBody (#192 + #313): the ONE composition — synthetic
       // product-owned `memory` section, then the SECTION_PRECEDENCE wire
@@ -2570,6 +2858,7 @@ export async function startServer(options: {
         handleIdentityGet(identityDir, identityClients, req.query as Record<string, unknown>, identityAgents),
         memoryInstructionsEnabled,
       );
+      if (gate.verdict === "excluded" && r.status === 200) { res.json(EXCLUDED_EMPTY.identity(gate.agent)); return; }
       // #653 roster-aware scope: the BARE (global) response carries the
       // observed-agents roster (#643 store — ids only, sanitized at intake)
       // so the editors can offer agent scopes beyond the override dirs.
@@ -2611,6 +2900,8 @@ export async function startServer(options: {
   // in BOTH aliases — the rename + migration is server-side; clients see no
   // difference in behaviour, only the URL.
   app.get("/context", (req, res) => {
+    const gate = excludedVerdictOf(req);
+    if (gate.verdict === "unreadable") { res.status(503).json({ error: "excluded list unreadable" }); return; }
     try {
       // Same serveIdentityBody composition as GET /identity — the alias
       // serves byte-equal behaviour by construction.
@@ -2618,6 +2909,7 @@ export async function startServer(options: {
         handleIdentityGet(identityDir, identityClients, req.query as Record<string, unknown>, identityAgents),
         memoryInstructionsEnabled,
       );
+      if (gate.verdict === "excluded" && r.status === 200) { res.json(EXCLUDED_EMPTY.identity(gate.agent)); return; }
       res.status(r.status).json(r.body);
     } catch (err) {
       logAndSendInternalError(res, "context", err);
@@ -2753,6 +3045,10 @@ export async function startServer(options: {
           llmConfigured.add(s.id);
         }
       }
+      // AC-P8 (PR P): the lease — the limits' input — is read only when the
+      // predicate said the limits are in force; while they are off the lease
+      // changes nothing and is not read at all.
+      const spacesEnforced = enforcementOn();
       const r = handleSpacesGet({
         spaces: resolvedSpaces,
         // The same count assembly fleet.spaces uses (spaceRowCounts) — one
@@ -2760,8 +3056,25 @@ export async function startServer(options: {
         counts: spaceRowCounts(db),
         observed: listObservedAgents(db),
         llmConfigured,
-        // #668: the ACTIVE count — archived spaces do not count against the cap.
-        limits: resolveSpacesLimit(activeSpaces(resolvedSpaces).length),
+        // #668: the ACTIVE count — archived spaces do not count against the
+        // cap. #688 step 1: the ONE resolver carries both numbers — the
+        // active-agent count (activeAgentIds, windowed) beside the space
+        // count; the caps ride as the edition's real numbers (LIMITS_ENFORCED
+        // is true since the 0.30 flip), null while the limits are not in force.
+        // #688 step 2: the verified lease's claims join as the lease input
+        // (one file read + one signature check; null while keyless) — a
+        // verified lease changes the caps on the wire.
+        limits: resolveEditionLimits({
+          activeAgentCount: activeAgentIds(db).size,
+          activeSpaceCount: activeSpaces(resolvedSpaces).length,
+          // PR T2: the lease read model reads the CONFIGURATION home —
+          // where the commands write the lease and the key — never the
+          // database's directory. PR P: read only when enforced.
+          lease: spacesEnforced ? currentLeaseClaims(hicortexHome()) : null,
+          // PR O: the predicate's answer beside the lease — the caps
+          // reported are the caps in force.
+          enforced: spacesEnforced,
+        }),
       });
       res.status(r.status).json(r.body);
     } catch (err) {
@@ -2796,6 +3109,39 @@ export async function startServer(options: {
   app.put("/spaces/assign", spacesWriteHandler("assign"));
   app.put("/spaces/unassign", spacesWriteHandler("unassign"));
 
+  // #669 (PR A): the excluded list — folders and agents that are never part of
+  // memory. GET serves it (the capturing clients fetch it before every run);
+  // PUT add/remove run the pure planners (exclusions.ts) against a FRESH config
+  // read and persist ONLY the `excluded` key through persistConfigUpdates. No
+  // re-resolve step: /distill and /ingest read the list per request, so a write
+  // is in force on the very next delivery. Bearer-only like /spaces (writable
+  // by any token holder — the single-token model), server mode by construction.
+  const excludedRoutes = createExcludedRoutes({
+    readExclusions: () => readExclusionsFromFile(pathJoin(stateDir, "config.json")),
+    readConfig: () => readConfigFile(stateDir),
+    persist: (patch) => persistConfigUpdates(pathJoin(stateDir, "config.json"), patch),
+  });
+  app.get("/excluded", excludedRoutes.get);
+  // #833: the server's own matcher answering for a client that cannot carry one
+  // (the standalone Pi and opencode files): {excluded: bool} for a workspace path
+  // and/or agent id. 503 when the list is unreadable (the client then injects and
+  // sends nothing). Reads only — nothing is recorded.
+  app.get("/excluded/check", (req, res) => {
+    try {
+      const caller = callerOf(req.query);
+      const verdict = gateCaller(readExclusionsFromFile(pathJoin(stateDir, "config.json")), caller);
+      if (verdict === "unreadable") {
+        res.status(503).json({ error: "excluded list unreadable" });
+        return;
+      }
+      res.json({ excluded: verdict === "excluded" });
+    } catch (err) {
+      logAndSendInternalError(res, "excluded/check", err);
+    }
+  });
+  app.put("/excluded/add", excludedRoutes.add);
+  app.put("/excluded/remove", excludedRoutes.remove);
+
   // #662: the create / edit / delete / rename-id routes — the daemon mounts
   // the exported factory below with its real seams; tests import the SAME
   // factory and inject through the same parameters (no mirrored glue).
@@ -2804,7 +3150,19 @@ export async function startServer(options: {
     db: () => db,
     readConfig: () => readConfigFile(stateDir),
     persist: (patch) => persistConfigUpdates(pathJoin(stateDir, "config.json"), patch),
-    limits: resolveSpacesLimit,
+    // #688 step 4 (PR O): the admin routes' limits source through the ONE
+    // projection with the configuration home's lease and the predicate's
+    // answer — a key-holding installation is refused at ITS caps, not at
+    // Community's, and every surface agrees. resolveSpacesLimit (no lease,
+    // the switch's own value) remains the pure default for every other
+    // caller and its output is unchanged.
+    limits: (used: number) => {
+      // AC-P8 (PR P): the predicate first, the lease read only when the
+      // limits are in force — while they are off the lease changes nothing
+      // here and is not read.
+      const enforced = enforcementOn();
+      return spacesLimitProjection({ used, lease: enforced ? currentLeaseClaims(hicortexHome()) : null, enforced });
+    },
     // LIVE RE-RESOLVE + the per-space LLM maps: these verbs change the SET
     // of spaces (a created space needs a client, a deleted/renamed one must
     // leave the maps), so unlike assign/unassign they rebuild them —
@@ -2839,486 +3197,32 @@ export async function startServer(options: {
   // Accepts text (string, preferred nightly path) OR messages (array, legacy).
   // Performs session-level dedup when session_id is present without segment_id.
   // Uses cached detectChunkSize per endpoint so the probe runs once per boot.
-  app.post("/distill", async (req, res) => {
-    if (!db) { res.status(503).json({ error: "Server not initialized" }); return; }
-
-    // #422: destructured ABOVE the no-LLM guard (it used to sit below) so the
-    // attribution fields exist at EVERY exit incl. the 503 — capture-health
-    // accounting records held posts there too. Nothing else reads them before
-    // the guard, so semantics are unchanged.
-    // NOTE (#332): a client-declared `privacy` body field is IGNORED — the
-    // classification stamp is server-derived below from source_agent × the
-    // roster. The field is deliberately not even destructured.
-    // NOTE (#614): the pre-#614 `client_confidential` BOOLEAN is ignored the
-    // same way (accepted-and-ignored, deliberately not destructured) — it was
-    // the client-writable classification channel the marker key closes; only
-    // the relayed marker CONTENT (`client_marker`), validated server-side
-    // below, can stamp a delivery confidential from the client end.
-    // #609/#614: `workspace_path` (the session's workspace) and `client_marker`
-    // (the marker file's relayed content) join the destructure — the two
-    // client-carried birthplace signals, composed below. An old client sends
-    // neither; a new client against an old server is a no-op (unknown fields
-    // are never read).
-    const { text, messages, source_agent, source_agent_id, source_domain, source_machine, workspace_path, client_marker, project, session_id, segment_id, session_date } = req.body ?? {};
-    // typeof guards at the one boundary — anything malformed reads as absent.
-    const workspacePath = typeof workspace_path === "string" && workspace_path ? workspace_path : null;
-    // #614: unlike workspace_path, an EMPTY string stays PRESENT — an empty
-    // pre-#614 marker file relays as "" and is refused (warned) below, never
-    // silently treated as "no marker".
-    const clientMarker = typeof client_marker === "string" ? client_marker : null;
-
-    // #567: fold the wire project ONCE, right after the destructure — the
-    // queue enqueue, the sync distill prompt, and the insert opts below all
-    // carry the canonical value, so an un-upgraded client's raw label never
-    // lands as a stored variant (old npx clients, frozen plugin copies, and
-    // un-refreshed extensions all canonicalize for free at the server).
-    const canonProjectVal = canonProject(project);
-
-    // #332: the classification stamp, derived ONCE per delivery from the
-    // source agent × the boot-resolved roster (deterministic, by birthplace —
-    // never a content judgment and never client-declared). Every downstream
-    // landing (queue row, sync insert) carries THIS value.
-    // #609: the derivation composes the birthplace signals — roster agent OR
-    // confidentialPaths pattern OR the marker arm.
-    // #614: the marker arm is now KEY-VALIDATED server-side — the boot-resolved
-    // confidentialMarkerKey compared timing-safe against the relayed content
-    // (an absent key makes every marker inert; a refused marker never reduces
-    // a server rule).
-    // #642: the derivation is now space-aware (deriveIntakeSpace): per-space
-    // PATH patterns first, then per-space MEMBER lists, then the confidential
-    // marker arm — over the boot-resolved resolvedSpaces (on a zero-space
-    // install the value is byte-identical: the materialized confidential
-    // space answers every arm exactly as the old roster+paths call did).
-    const derivedPrivacy = deriveIntakeSpace(
-      typeof source_agent === "string" ? source_agent : null,
-      resolvedSpaces,
-      {
-        workspacePath,
-        markerContent: clientMarker,
-        markerKey: confidentialMarkerKey,
-      },
-    );
-    // #614: the rate-limited refusal warn at the intake seam. Marker content
-    // arrived and did NOT validate — no key configured (the arm is inert), or
-    // a mismatch (stale pre-key marker / rotated key / forgery). One guard
-    // covers both cases; warnRefusedMarker itself is once-per-process and
-    // never echoes the content or the key. A matching marker never warns; an
-    // absent marker (null) never warns.
-    if (clientMarker !== null && clientMarker !== confidentialMarkerKey) {
-      warnRefusedMarker({ markerKey: confidentialMarkerKey, workspacePath });
-    }
-
-    // #422 capture health: normalize the wire fields ONCE so every exit below
-    // records with a one-liner (recordDistillActivity re-sanitizes machine/
-    // agent — the builder only forwards + picks the byte count). bytes = the
-    // resolved (post-redaction) conversationText length, 0 while unresolved.
-    const capEntry = (bytes: number, outcome: DistillOutcome) => ({
-      machine: source_machine,
-      agent: source_agent,
-      sessionId: session_id,
-      segmentId: segment_id,
-      bytes,
-      outcome,
-    });
-
-    // #423 phase 3 (D3): operator capture pause — server-side 200-skip. The
-    // pause table is read per POST, so a pause takes effect on the very next
-    // /distill (no restart). Deliberately ABOVE the no-LLM guard: a paused
-    // bundle must skip regardless of LLM state — a 503 there would hold the
-    // client's cursor on a box that is deliberately not capturing. The 200 is
-    // the point: capture.ts treats every 200 as confirmed and advances its
-    // cursor, so paused sessions are deliberately NOT captured and never
-    // re-sent/backfilled. Zero client changes.
-    const pause = capturePauseKey(source_machine, source_agent);
-    if (isCapturePaused(db, pause.machine, pause.harness)) {
-      recordDistillActivity(db, capEntry(0, "paused"));
-      res.status(200).json({ skipped: true, paused: true, machine: pause.machine, harness: pause.harness });
-      return;
-    }
-
-    // #529 queue mode: the ONE branch condition into the sync flow. Queue
-    // mode = the kill switch is ON (default) AND this is not a fresh brain
-    // (empty memories + empty inbox distills synchronously — the bootstrap
-    // carve-out keeps first-ever memories immediate). Computed once, used at
-    // the no-LLM guard below (queue mode needs no LLM to accept a delivery —
-    // the drain defers when none is configured) and at the queue branch after
-    // the dedup prechecks. `distillQueue: false` lands here as false ALWAYS →
-    // the sync flow below runs byte-identically to pre-#529.
-    const queueMode = resolveQueueMode(db, distillQueueEnabled);
-
-    if (!llm || !llmConfig) {
-      if (!queueMode) {
-        recordDistillActivity(db, capEntry(0, "held"));
-        res.status(503).json({ error: "No LLM configured — run npx @gamaze/hicortex init. Session will be retried." });
-        return;
-      }
-      // Queue mode with no LLM: fall through — the queue branch below stores
-      // the delivery without any LLM call and the nightly drain defers until
-      // an LLM is configured.
-    }
-
-    // #642: the sync path's per-space client resolution — the drain's
-    // selection (distill-queue.ts) mirrored at the HTTP boundary. 'standard'
-    // → the main client; 'confidential' → the dedicated confidential fields;
-    // any other stamp → the BOOT-RESOLVED per-space client (buildSpaceLlms at
-    // the spaces seam: explicit spaces.<id>.llm* wins, else the inherited
-    // llmConfidential* endpoint — the same client object the confidential pool
-    // uses). Absent = HOLD, never a fallback: the main model is not a
-    // representable answer for non-shared text.
-    const deliverySpace = spaceOf(derivedPrivacy);
-    const syncDeliveryPair = (): { client: LlmClient; config: LlmConfig } | null => {
-      if (deliverySpace === "confidential") {
-        return confidentialLlm && confidentialLlmConfig
-          ? { client: confidentialLlm, config: confidentialLlmConfig }
-          : null;
-      }
-      if (deliverySpace !== "standard") {
-        const client = spaceClients.get(deliverySpace);
-        const config = spaceConfigs.get(deliverySpace);
-        return client && config ? { client, config } : null;
-      }
-      return llm && llmConfig ? { client: llm, config: llmConfig } : null;
-    };
-
-    // #332/#642 sync-mode refusal: a NON-SHARED delivery whose space has no
-    // client answers 503 — the client holds its cursor and retries (the
-    // strict-mode watermark precedent). It is NEVER distilled on the main
-    // model. 'confidential' keeps its exact #332 wording; every other space
-    // id gets the same hold naming itself and its config pointer. Queue mode
-    // stores the delivery and the drain holds it instead (per-item
-    // skip-and-continue); a fresh install's first delivery derives a space
-    // only when members/paths are configured, and a space configured without
-    // a model refuses HERE — the fresh-brain immediate-distill carve-out can
-    // never route non-shared text to the main model either.
-    if (!queueMode && deliverySpace !== "standard" && !syncDeliveryPair()) {
-      recordDistillActivity(db, capEntry(0, "held"));
-      res.status(503).json({
-        error:
-          deliverySpace === "confidential"
-            ? "Confidential delivery held — no confidential model configured " +
-              "(llmConfidentialBaseUrl/ApiKey). It will be retried; it is never distilled on the main model."
-            : `Delivery held — space '${deliverySpace}' has no model configured ` +
-              `(spaces.${deliverySpace}.llmBaseUrl + llmApiKey, or the llmConfidential* endpoint). ` +
-              `It will be retried; it is never distilled on the main model.`,
-      });
-      return;
-    }
-
-    // Resolve the conversation text from either the pre-denoised string or raw messages array.
-    // `fromTextBranch` is captured once so the redaction gate below uses the SAME
-    // discriminator as the resolution (avoids re-redacting the messages-derived
-    // text in the `{text: "", messages: [...]}` edge case — harmless only because
-    // redaction is idempotent, but the comment/code must agree).
-    const fromTextBranch = typeof text === "string" && text.length > 0;
-    let conversationText: string;
-    if (fromTextBranch) {
-      conversationText = text;
-    } else if (Array.isArray(messages) && messages.length > 0) {
-      // The messages branch already redacts via extractConversationText
-      // (distiller.ts), which calls redact() as its final step. #332: it
-      // receives the SAME redaction config (the extended preset for
-      // non-shared deliveries) so both branches redact identically.
-      // #642: the preset keys on the delivery's SPACE, not the literal
-      // 'confidential' — redaction strength follows the class (any private
-      // pool's captures are the contact-identifier-rich kind).
-      conversationText = extractConversationText(messages, {
-        extended: deliverySpace !== "standard",
-      });
-    } else {
-      res.status(400).json({ error: "Provide either 'text' (string) or 'messages' (array)" });
-      return;
-    }
-
-    // SERVER-SIDE REDACTION (#252): scrub secrets/PII from the text branch
-    // BEFORE it reaches the distillation LLM or storage. Client-side redaction
-    // (capture.ts) is customer-disableable; a processor cannot base a privacy
-    // claim on scrubbing the caller can switch off, and unredacted secrets
-    // would reach the LLM subprocessor. Unconditional + idempotent — safe for
-    // self-hosted too (a second pass over already-redacted text is a no-op;
-    // the [REDACTED] marker is excluded by the generic_secret pattern's
-    // negative lookahead, and format-specific patterns don't match it). The
-    // messages branch is already covered above. Disable-resistance
-    // (hostedMode) is Phase 0b.
-    // #332 redaction pilot: CONFIDENTIAL deliveries use the extended preset
-    // (DEFAULT_PATTERNS + emails + phone numbers) — the material a
-    // confidential-circle agent captures is exactly the contact-identifier-rich
-    // kind (#558). Standard deliveries keep today's set byte-identically.
-    // #642: the preset keys on the delivery's SPACE, not the literal
-    // 'confidential' — every private pool's deliveries redact identically.
-    if (fromTextBranch) {
-      const { text: redacted, count } = redact(conversationText, {
-        extended: deliverySpace !== "standard",
-      });
-      if (count > 0) {
-        console.log(`[hicortex] Redacted ${count} secret(s) from /distill text`);
-      }
-      conversationText = redacted;
-    }
-
-    // Segment-exact dedup (#189): an incremental capture POST carries
-    // segment_id "<start>-<end>[.pN]". Skip iff THIS exact segment's chunks are
-    // already stored (keys "<sid>#<segment_id>#<i>"). This is what lets a failed
-    // segment be safely retried with the same id, and a legacy session-level row
-    // (key "<sid>#<i>", no segment) does NOT match — so the #189 recovery
-    // re-ingest is never blocked by night-1's whole-session rows.
-    // ALSO consults dedup_log (#100): a merged-away loser's source_session
-    // marker survives there after the `memories` row is deleted, so a
-    // `hicortex dedup --apply` merge can't be undone by a retried/recaptured
-    // segment silently re-ingesting the same content.
-    // #529: ALSO consults the distill inbox — a QUEUED-but-undistilled
-    // segment re-POST answers 200 skipped (same client contract as a stored
-    // duplicate: the cursor advances, the segment is never queued twice). In
-    // sync mode the inbox is empty by construction, so behavior there is
-    // unchanged.
-    if (session_id && segment_id) {
-      const existingCount =
-        countExistingSegment(db, session_id as string, segment_id as string) +
-        countQueuedSegment(db, session_id as string, segment_id as string);
-      if (existingCount > 0) {
-        recordDistillActivity(db, capEntry(conversationText.length, "skipped"));
-        res.status(200).json({ skipped: true, existing_count: existingCount });
-        return;
-      }
-    }
-
-    // Session-level dedup: when session_id is present and this is a whole-session
-    // POST (no segment_id — legacy ≤0.13.1 clients), skip if any chunk of this
-    // session is already stored (memories OR dedup_log — see above).
-    // #529: the inbox is mirrored here too (any queued row of the session).
-    // Unchanged: legacy clients keep exact behaviour.
-    if (session_id && !segment_id) {
-      const existingCount =
-        countExistingSession(db, session_id as string) +
-        countQueuedSession(db, session_id as string);
-      if (existingCount > 0) {
-        recordDistillActivity(db, capEntry(conversationText.length, "skipped"));
-        res.status(200).json({ skipped: true, existing_count: existingCount });
-        return;
-      }
-    }
-
-    // #529 queue branch: store the redacted segment durably and answer the
-    // SAME 201 shape with zeroed counts + `queued: true` — the client
-    // contract (cursor advances on 201) is untouched; capture.ts only swaps
-    // its log line when `queued` is present. NO LLM call: the probe gate,
-    // chunk-size detection, and the token gate all live in the nightly's
-    // drain now. Redaction already happened above, so the inbox never holds
-    // unredacted text (#529 ruling: same protection as the DB).
-    // The enqueue's UNIQUE(session_id, segment_id) insert is idempotent — a
-    // duplicate (only reachable via a racing identical POST; the prechecks
-    // above already answered the sequential re-POST) returns the same
-    // 200-skip contract.
-    if (queueMode) {
-      const { duplicate } = enqueueDistill(db, {
-        text: conversationText,
-        source_agent,
-        source_agent_id,
-        source_domain,
-        source_machine,
-        // #609: the workspace path rides the queue row so the drain's inserts
-        // keep it and backfill-privacy can path-match queued rows.
-        workspace_path: workspacePath,
-        project: canonProjectVal,
-        session_id,
-        segment_id,
-        session_date,
-        // #332: the queue row carries the DERIVED stamp — the drain trusts it
-        // (and routes the item to the matching model). #642: the third arg is
-        // the boot-resolved known space set so a space stamp SURVIVES the
-        // normalize boundary (the handler derives only ids resolvedSpaces
-        // knows, so the fail-closed THROW of AC-7 never fires for them).
-        privacy: derivedPrivacy,
-      }, knownSpaceIds({ byId: spaceById }));
-      recordDistillActivity(db, capEntry(conversationText.length, duplicate ? "skipped" : "ok"));
-      if (duplicate) {
-        res.status(200).json({ skipped: true, existing_count: 0 });
-        return;
-      }
-      res.status(201).json({
-        ids: [],
-        distilled: 0,
-        dropped: [],
-        // #287 shape kept (zeros — no LLM ran) so pre-#529 clients parse the
-        // body unchanged; `queued: true` is the new signal.
-        usage: { prompt: 0, completion: 0, total: 0 },
-        queued: true,
-      });
-      return;
-    }
-
-    // #529: from here on queueMode is false, so the no-LLM guards above have
-    // already answered 503 in every path that reaches this line. Restated so
-    // the sync flow keeps its non-null llm/llmConfig typing unchanged.
-    if (!llm || !llmConfig) {
-      res.status(503).json({ error: "No LLM configured — run npx @gamaze/hicortex init. Session will be retried." });
-      return;
-    }
-
-    // #332/#642 per-pool client selection (the sync path's mirror of the
-    // drain's selection), routed by SPACE: standard → the main client;
-    // 'confidential' → the confidential fields; any other stamp → its
-    // boot-resolved per-space client. The refusal above guarantees the pair
-    // exists by here ('standard' by the no-LLM guard just above) — the 503
-    // backstop below is defensive only, but refusing beats a silent `!` if
-    // that invariant ever breaks: there is no code path that answers "give me
-    // SOME client for this space". The probe gate + chunk-size cache below
-    // use the SELECTED endpoint's config.
-    const syncPair = syncDeliveryPair();
-    if (!syncPair) {
-      recordDistillActivity(db, capEntry(conversationText.length, "held"));
-      res.status(503).json({
-        error:
-          "The model configured for this delivery's space vanished mid-request — " +
-          "held; it is never distilled on the main model. It will be retried.",
-      });
-      return;
-    }
-    const syncLlm: LlmClient = syncPair.client;
-    const syncLlmConfig: LlmConfig = syncPair.config;
-
-    // #337: readiness gate — cached minimal generation probe BEFORE
-    // detectChunkSize + distillSession, so a dead endpoint never even pays the
-    // chunk-size probe. Placed AFTER the dedup short-circuits (a duplicate
-    // costs nothing and must not trip the gate). On failure: 503 with the
-    // diagnosis — the capture client treats non-201/200 as transient and holds
-    // its cursor (capture.ts), so the segment is retried next run, never lost.
-    if (!(await resolveDistillProbeGate(syncLlm, syncLlmConfig))) {
-      recordDistillActivity(db, capEntry(conversationText.length, "held"));
-      res.status(503).json({ error: "LLM endpoint not generating — session will be retried" });
-      return;
-    }
-
-    // Cache detectChunkSize per endpoint so we probe at most once per server boot.
-    // numCtx is passed so chunk size derives from the request's ACTUAL context
-    // window (#231, #228) — the chunker and the request agree by construction.
-    const cacheKey = `${syncLlmConfig.provider}/${syncLlmConfig.model}@${syncLlmConfig.baseUrl}`;
-    if (!chunkSizeCache.has(cacheKey)) {
-      chunkSizeCache.set(cacheKey, await detectChunkSize(syncLlmConfig.provider, syncLlmConfig.model, syncLlmConfig.baseUrl, syncLlmConfig.numCtx));
-    }
-    const chunkSize = chunkSizeCache.get(cacheKey)!;
-
-    const date = typeof session_date === "string" && session_date ? session_date : new Date().toISOString().slice(0, 10);
-
-    // Per-entry idempotency prefix for the legacy segment_id path.
-    const sourcePrefix = session_id
-      ? `${session_id as string}${segment_id ? `#${segment_id as string}` : ""}`
-      : undefined;
-
-    // #5: declared outside the try so the finally can record tokens spent even
-    // when distillSession throws partway through (the LLM calls already happened).
-    let distillUsage = { prompt: 0, completion: 0, total: 0 };
-    try {
-      // #5: token-budget gate — refuse (429) BEFORE the LLM call if the tenant is
-      // already at/over the monthly cap. Placed after the dedup short-circuits so
-      // a skipped duplicate neither trips the gate nor consumes budget. The client
-      // capture loop holds its cursor on 429 (dup-over-loss, capture.ts:303).
-      if (isTokenBudgetExceeded(stateDir)) {
-        recordDistillActivity(db, capEntry(conversationText.length, "held"));
-        res.status(429).json({ error: "token budget exceeded", retry: "next billing period" });
-        return;
-      }
-      // Collect gate-dropped entries so they can ride back in the response and
-      // land in the caller's file-persisted nightly log (#156 audit trail); the
-      // server-side per-entry console.log in distillChunk stays as well.
-      const dropped: string[] = [];
-      const entries = await distillSession(
-        // #332/#642: the per-pool selection — syncLlm is the delivery's
-        // SPACE client (confidential fields for 'confidential', the per-space
-        // client otherwise; guaranteed non-null by the refusal).
-        syncLlm, conversationText, canonProjectVal ?? "unknown", date, chunkSize, dropped,
-        (u) => {
-          distillUsage.prompt += u.prompt_tokens ?? 0;
-          distillUsage.completion += u.completion_tokens ?? 0;
-          distillUsage.total += u.total_tokens ?? 0;
-        },
-        // #339: identify this POST in the NO_EXTRACT over-firing warning —
-        // segment_id (incremental capture), else session_id (legacy), else none.
-        typeof segment_id === "string" && segment_id
-          ? segment_id
-          : typeof session_id === "string" && session_id
-            ? session_id
-            : undefined,
-      );
-
-      // Phase 1 — embed every chunk up front (async). If ANY embed fails we
-      // never reach the insert, so nothing is stored.
-      const createdAt = new Date(date).toISOString();
-      const toStore: Array<{ content: string; memoryType: string; embedding: Float32Array; i: number }> = [];
-      for (let i = 0; i < entries.length; i++) {
-        const entry = entries[i];
-        if (typeof entry !== "object" || !entry.content || !entry.content.trim()) continue;
-        toStore.push({
-          content: entry.content,
-          memoryType: entry.memoryType,
-          embedding: await embed(entry.content),
-          i,
-        });
-      }
-
-      // Phase 2 — insert all chunks in ONE transaction (fix 4). A segment's
-      // chunks are all-or-nothing: any insert failure rolls back the whole set
-      // and returns 500, so the content-blind segment-exact dedup never sees a
-      // half-stored segment and the retry re-distills cleanly. (Applies to the
-      // legacy whole-session path too — same loop.)
-      const insertAll = db!.transaction((): string[] => {
-        const out: string[] = [];
-        for (const { content, memoryType, embedding, i } of toStore) {
-          out.push(
-            storage.insertMemory(db!, content, embedding, {
-              sourceAgent: source_agent ?? "unknown",
-              // Attribution + provenance only (0.16.x): client-declared, never
-              // filtered. Default null for older clients that don't send them.
-              sourceAgentId: typeof source_agent_id === "string" ? source_agent_id : null,
-              sourceDomain: typeof source_domain === "string" ? source_domain : null,
-              // #609: the workspace path (metadata for the path backfill +
-              // attribution); null for deliveries that carried none.
-              workspacePath,
-              sourceMachine: storage.sanitizeSourceMachine(source_machine),
-              // Per-chunk key: "<session_id>[#<segment_id>]#<i>". The prefix
-              // matches the dedup checks above, so a re-run is idempotent.
-              sourceSession: sourcePrefix ? `${sourcePrefix}#${i}` : undefined,
-              // #567: canonical (folded once above the queue/sync branch).
-              project: canonProjectVal,
-              // #216: the distiller now classifies each entry as
-              // experience/knowledge/decisions via the [E]/[K]/[D] tag parsed in
-              // distiller.ts. Pre-#216 distiller output (no tag) defaults to
-              // experience in the parser, so this is backward compatible.
-              memoryType,
-              // #332: the DERIVED stamp — same value the queue branch would
-              // have carried (client-declared privacy never reaches here).
-              privacy: derivedPrivacy,
-              createdAt,
-            }),
-          );
-        }
-        return out;
-      });
-      const ids = insertAll();
-
-      recordDistillActivity(db, capEntry(conversationText.length, "ok"));
-      res.status(201).json({
-        ids,
-        distilled: ids.length,
-        dropped: dropped.map((d) => (d.length > 120 ? `${d.slice(0, 120)}…` : d)),
-        // #287: this segment's metered usage — the same breakdown
-        // recordDistillUsage accrues below. Lets the capturing nightly
-        // attribute distill tokens in its dashboard snapshot
-        // (new_this_run.tokens_by_stage.distill). Always present (zeros when
-        // no chunk reached an LLM call); pre-#287 clients ignore it.
-        usage: distillUsage,
-      });
-    } catch (err) {
-      recordDistillActivity(db, capEntry(conversationText.length, "held"));
-      res.status(500).json({ error: "Distillation failed" });
-      console.error(`[hicortex] /distill: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
-    } finally {
-      // #5: record tokens spent against the monthly budget — in finally so a
-      // mid-distil throw (some chunks' LLM calls already happened) still counts.
-      // No-op when cap=0 (enforcement off) or distillUsage.total=0 (gate refused
-      // / no chunk reached an LLM call).
-      if (distillUsage.total > 0) recordDistillUsage(stateDir, distillUsage);
-    }
-  });
+  app.post("/distill", createDistillHandler({
+    // Live module state, read at REQUEST time (getters — never a boot
+    // snapshot): the admin write routes and the marker-key rotation
+    // re-resolve these in place (#662, #616), and a delivery is judged by
+    // the CURRENT values.
+    get db() { return db; },
+    get llm() { return llm; },
+    get llmConfig() { return llmConfig; },
+    get confidentialLlm() { return confidentialLlm; },
+    get confidentialLlmConfig() { return confidentialLlmConfig; },
+    get spaceClients() { return spaceClients; },
+    get spaceConfigs() { return spaceConfigs; },
+    get resolvedSpaces() { return resolvedSpaces; },
+    get spaceById() { return spaceById; },
+    get confidentialMarkerKey() { return confidentialMarkerKey; },
+    // Boot-stable values.
+    distillQueueEnabled,
+    stateDir,
+    // The per-process helpers the boot function holds today, handed in —
+    // the handler module creates nothing at import (#761).
+    chunkSizeCache,
+    resolveDistillProbeGate,
+    warnLimitSkippedAgent,
+    canonProject,
+    readConfigFile,
+  }));
 
   // -------------------------------------------------------------------------
   // REST /update — update a memory (and re-embed when content changes).
@@ -3443,12 +3347,16 @@ export async function startServer(options: {
       res.status(400).json({ error: "Missing or invalid 'id' field" });
       return;
     }
+    // #833: an excluded caller reads the unknown-id answer below and corroborates
+    // nothing; an unreadable list is the same 503 as everywhere.
+    const callerGate = excludedVerdictOf(req);
+    if (callerGate.verdict === "unreadable") { res.status(503).json({ error: "excluded list unreadable" }); return; }
 
     // #671: the /update space check, with the seam resolved BEFORE the id
     // (a missing and a hidden id record identically). The one helper owns
     // the contract — the sentence is this route's own unknown-id text.
     const visible = requesterVisibleSpaces(req.query.agent);
-    const fullId = resolveMemoryId(db, id);
+    const fullId = callerGate.verdict === "excluded" ? null : resolveMemoryId(db, id);
     if (!fullId) {
       res.status(404).json({ error: "Memory not found" });
       return;
@@ -3597,6 +3505,9 @@ export async function startServer(options: {
       res.status(400).json({ error: `Invalid op: must be one of ${VALID_OPS.join(", ")}` });
       return;
     }
+    // #833: the content-bearing ops answer empty for an excluded caller; op=export
+    // stays ungated (it feeds /viz, which carries no caller).
+    if (op !== "export" && excludedReadGate(req, res, () => void res.json(EXCLUDED_EMPTY.graph(op)))) return;
 
     const rawLimit = req.query.limit ? Number(req.query.limit) : undefined;
     // Floor + minimum 1: negative/fractional values would otherwise reach SQL
@@ -3729,6 +3640,20 @@ export async function startServer(options: {
   app.get("/dashboard/data", dashboardDataHandler(
     () => db!,
     () => readConfigFile(stateDir),
+    // #688 step 2: the same ONE lease read model GET /spaces uses — one
+    // clock, one source of truth; a verified lease changes the caps on the wire.
+    // PR P (AC-P8): the handler asks for the lease only when the predicate
+    // said the limits are in force — while they are off this getter is
+    // never called.
+    () => currentLeaseClaims(hicortexHome()),
+    // PR O: the predicate's answer beside the lease — the dashboard reports
+    // the caps in force.
+    () => enforcementOn(),
+    // PR P: the licence block — the ONE read model's object, read per
+    // request with no cache that outlives it. The coordinator's rule lets
+    // THIS endpoint (and /account) read the licence facts whatever the
+    // limits' state; the LIMITS' lease read above stays lazy regardless.
+    () => gatherLicenseStatus({ db: () => db }),
   ));
 
   // GET /dashboard/field — the console flight-field payload (#409/#421
@@ -3824,6 +3749,10 @@ export async function startServer(options: {
   // bypass applies. Handler lives in src/dashboard.ts next to its twin.
   app.get("/account", accountHandler(
     () => readConfigFile(stateDir),
+    // PR P: the licence block — the SAME object /dashboard/data carries, so
+    // the console needs no second fetch (read per request, fail-soft by
+    // construction).
+    () => gatherLicenseStatus({ db: () => db }),
   ));
 
   // GET /account/token — the install's connection token for the console
@@ -3838,6 +3767,28 @@ export async function startServer(options: {
   app.get("/account/token", accountTokenHandler(
     () => authToken,
   ));
+
+  // POST /license/accept — the console's acceptance overlay (#688 step 4,
+  // PR P; fix round 1, item 1): the thin adapter lives in dashboard.ts
+  // (licenseAcceptHandler) beside its account twins — the daemon mounts it
+  // with the SERVER's home (the configuration home, where every licence
+  // record lives) behind the same authentication as every other writing
+  // route. Its guards, and their reasons, are documented there.
+  app.post("/license/accept", licenseAcceptHandler(() => hicortexHome()));
+
+  // PUT/DELETE /license/key — the console's key entry and clear (#841): the
+  // CLI's own key switch and clear (license-cli.ts, one implementation), behind
+  // the same origin guard as the acceptance and the daemon's authentication.
+  // The command family is imported when used (it imports the installer's
+  // configuration writer, as the installer's own key answer does). A hosted
+  // home's license is the plan's, so these routes refuse there.
+  const licenseKeyDeps = {
+    enterKey: async (keyId: string) => (await import("./license-cli.js")).runInstallerKeyEntry(hicortexHome(), keyId),
+    clearKey: async () => (await import("./license-cli.js")).clearLicenseKey(hicortexHome(), pathJoin(hicortexHome(), "config.json")),
+    applicable: () => (hostedMode ? ("hosted" as const) : ("ok" as const)),
+  };
+  app.put("/license/key", licenseKeyEntryHandler(licenseKeyDeps));
+  app.delete("/license/key", licenseKeyClearHandler(licenseKeyDeps));
 
   // SSE endpoint — each connection gets its own McpServer + transport
   app.get("/sse", async (req, res) => {
@@ -3894,9 +3845,15 @@ export async function startServer(options: {
     throw err;
   });
 
+  // #688 step 4 (PR M): the daily licence check-in's timer, armed after
+  // listen (below) and cleared here — the handle is null when nothing was
+  // armed (client mode, no valid key).
+  let licenseCheckinTimer: CheckinTimerHandle | null = null;
+
   // Graceful shutdown
   const shutdown = () => {
     console.log("[hicortex] Shutting down...");
+    licenseCheckinTimer?.clear();
     for (const transport of transports.values()) {
       transport.close().catch(() => {});
     }
@@ -3929,6 +3886,40 @@ export async function startServer(options: {
   // per host grows, revisit (e.g. warm on first authenticated request
   // instead of boot).
   warmEmbedder(embed);
+
+  // #688 step 4 (PR M): arm the daily licence check-in beside the warm-up,
+  // after listen — server mode only (config.mode === "client" arms nothing
+  // inside scheduleCheckins), no valid key arms nothing, the timer is unref'd
+  // so it never holds the process open, and every tick is fail-soft (the
+  // serving paths above are untouched by a failed ask). Nothing here
+  // ENFORCES anything — the seams do, through the one predicate.
+  licenseCheckinTimer = scheduleCheckins({
+    // PR T2 — ONE HOME, and the configuration AS IT IS NOW: the reader
+    // reads the configuration home's file at boot and at EVERY tick, so a
+    // key entered by hand on a running daemon is seen without a restart and
+    // a removed key stops checking in; the timer is armed in server mode
+    // whatever the boot-time configuration held.
+    readConfig: () => readCheckinConfig(hicortexHome()),
+    stateDir: hicortexHome(),
+    attempt: (config) =>
+      runCheckin({
+        stateDir: hicortexHome(),
+        config,
+        now: () => new Date(),
+        version: checkinVersion(),
+        transport: makeCheckinTransport(),
+        // The tick's own configuration: a space added after boot is counted,
+        // not reported stale from a boot-time snapshot.
+        readCounts: async () => readCheckinCounts(db!, config),
+      }),
+    // PR R (release-checklist item 7): the tick's line takes the limits'
+    // state from the ONE read model — asked only after an attempt, once per
+    // line, so the free-row clause of the Active state reaches this line too.
+    limitsState: () => licenseLimitsState(hicortexHome()),
+    now: () => new Date(),
+    random: Math.random,
+    delay: defaultCheckinDelay,
+  });
 }
 
 // ---------------------------------------------------------------------------

@@ -85,6 +85,30 @@ export function parseConfigDomains(config: Record<string, unknown> | null | unde
 }
 
 /**
+ * The ONE warning for installs still on the legacy project-grouping mode:
+ * the saved config carries no `domains` vocabulary, so consolidation keeps
+ * grouping memories by project. The mode itself is unchanged and nothing is
+ * migrated — the fix is the user's to make: run init again, which scaffolds
+ * the default vocabulary when the key is absent; when a list is present but
+ * empty or invalid, init leaves it alone, so it is repaired by hand. Called
+ * once per
+ * daemon boot and once per nightly run (server mode only — a client machine
+ * never consolidates locally; its vocabulary lives on the server). A no-op
+ * when a vocabulary is configured.
+ */
+export function warnLegacyProjectGroupingMode(
+  config: Record<string, unknown> | null | undefined,
+): void {
+  if (parseConfigDomains(config)) return;
+  console.warn(
+    "[hicortex] No knowledge domains configured — this install still uses " +
+      'the legacy project-grouping mode. Run "npx @gamaze/hicortex init" ' +
+      'again, or fill in the "domains" list in the configuration file, ' +
+      "to move to knowledge domains.",
+  );
+}
+
+/**
  * Stable cache-invalidation key for a configured domain set: sha256 of the
  * sorted, lowercased domain names. Changing the list (add/remove/rename)
  * changes the hash and triggers a re-file of affected rows.

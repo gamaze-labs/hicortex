@@ -15,8 +15,6 @@ import * as storage from "./storage.js";
 import { readNonNegativeConfig, readPositiveConfig } from "./config-read.js";
 import { importanceScoring, reflection, domainCuration } from "./prompts.js";
 import { createHash } from "node:crypto";
-import { isPro } from "./features.js";
-import { louvainCommunities } from "./graph.js";
 import { loadState, updateState } from "./state.js";
 import {
   classifyMemoryTags,
@@ -52,16 +50,15 @@ import * as CALIBRATION from "./calibration.js";
  * budget, so time alone cannot protect it. Consumed
  * in run order: a stage that exhausts it defers its remainder via its cursor.
  * 5000 clears a one-time classification backlog in a couple of runs with
- * margin. Config: `nightlyLlmCallBudget` (#405); the old
- * `consolidateMaxLlmCalls` key is a deprecated alias honored one release.
+ * margin. Config: `nightlyLlmCallBudget` (#405). The old
+ * `consolidateMaxLlmCalls` key is REMOVED — it sets nothing and is reported
+ * by the removed-keys warning (config-read.ts).
  */
 export const DEFAULT_NIGHTLY_LLM_CALL_BUDGET = 5000;
 
 /**
  * Resolve the per-run LLM call budget from config (#405):
  *  - `nightlyLlmCallBudget` present (positive finite) → it wins;
- *  - else `consolidateMaxLlmCalls` present → used as a DEPRECATED ALIAS with
- *    a warn naming the replacement (honored one release);
  *  - absent/invalid → the 5000 default.
  */
 export function resolveNightlyLlmCallBudget(
@@ -70,15 +67,6 @@ export function resolveNightlyLlmCallBudget(
   const c = config ?? {};
   if (c.nightlyLlmCallBudget !== undefined) {
     return readPositiveConfig(c, "nightlyLlmCallBudget", DEFAULT_NIGHTLY_LLM_CALL_BUDGET);
-  }
-  if (c.consolidateMaxLlmCalls !== undefined) {
-    const legacy = readPositiveConfig(c, "consolidateMaxLlmCalls", DEFAULT_NIGHTLY_LLM_CALL_BUDGET);
-    console.warn(
-      `[hicortex] config key "consolidateMaxLlmCalls" is deprecated — renamed ` +
-        `"nightlyLlmCallBudget" (same meaning, now the ONE per-run LLM call ceiling). ` +
-        `The old key is honored for one release; rename it to clear this warning.`,
-    );
-    return legacy;
   }
   return DEFAULT_NIGHTLY_LLM_CALL_BUDGET;
 }
@@ -1282,55 +1270,10 @@ async function stageDomainCuration(
 
   let domains: ModuleDomain[];
 
-  if (!isPro()) {
-    // OSS: Louvain community detection on the memory_links graph (zero LLM cost)
-    const graph = louvainCommunities(db);
-    if (graph.communities.length > 1 && graph.edgeCount >= 5) {
-      // Map communities to domains by finding the dominant project in each
-      // Pre-load all memory→project mappings in one query (avoids N+1)
-      const allProjectRows = db
-        .prepare("SELECT id, project FROM memories WHERE project IS NOT NULL")
-        .all() as Array<{ id: string; project: string }>;
-      const memProject = new Map(allProjectRows.map((r) => [r.id, r.project]));
-
-      domains = [];
-      for (const comm of graph.communities) {
-        const projectCounts = new Map<string, number>();
-        for (const memId of comm.members) {
-          const proj = memProject.get(memId);
-          if (proj) {
-            projectCounts.set(proj, (projectCounts.get(proj) ?? 0) + 1);
-          }
-        }
-        const projects = [...projectCounts.keys()];
-        if (projects.length === 0) continue;
-        // Name domain after the dominant project or combine top 2
-        const sorted = [...projectCounts.entries()].sort((a, b) => b[1] - a[1]);
-        const name = sorted.length >= 2 && sorted[1][1] > sorted[0][1] * 0.3
-          ? `${sorted[0][0]} + ${sorted[1][0]}`
-          : sorted[0][0];
-        const memoryCount = projects.reduce(
-          (s, p) => s + (projectRows.find((r) => r.project === p)?.cnt ?? 0), 0
-        );
-        const lessonCount = projects.reduce(
-          (s, p) => s + (lessonsByProject.get(p) ?? 0), 0
-        );
-        domains.push({ name, projects, memoryCount, lessonCount, keywords: [] });
-      }
-      domains.sort((a, b) => b.memoryCount - a.memoryCount);
-      console.log(`[hicortex] Louvain clustering: ${graph.communities.length} communities, modularity ${graph.modularity.toFixed(3)}`);
-    } else {
-      // Not enough edges for meaningful clustering — fall back to project=domain
-      domains = projectRows.map((r) => ({
-        name: r.project,
-        projects: [r.project],
-        memoryCount: r.cnt,
-        lessonCount: lessonsByProject.get(r.project) ?? 0,
-        keywords: [],
-      }));
-    }
-  } else {
-    // Pro: LLM-curated domains
+  {
+    // LLM-curated domains (the legacy project-grouping mode's only body —
+    // the pre-0.10 OSS Louvain alternative was unreachable since the tier
+    // gates were removed and is deleted)
     if (!budget.use("domain_curation")) {
       return { curated: false, domains: 0, reason: "budget_exhausted" };
     }
@@ -2157,9 +2100,8 @@ export async function runConsolidation(
   stateDir?: string,
   domainOptions?: DomainStageOptions,
   /** The ONE per-run LLM-call ceiling (#405/#241). The caller resolves
-   *  `nightlyLlmCallBudget` from config (consolidateMaxLlmCalls is a
-   *  deprecated alias — resolveNightlyLlmCallBudget) and passes it; unset →
-   *  the exported DEFAULT_NIGHTLY_LLM_CALL_BUDGET (5000). */
+   *  `nightlyLlmCallBudget` from config (resolveNightlyLlmCallBudget) and
+   *  passes it; unset → the exported DEFAULT_NIGHTLY_LLM_CALL_BUDGET (5000). */
   budgetMaxCalls?: number,
   /** Soft cap on the corpus (#245). Nightly.ts reads `memorySoftCap` from
    *  config and passes it; unset → `DEFAULT_MEMORY_SOFT_CAP` (10000). `0`
@@ -2352,8 +2294,8 @@ export async function runConsolidation(
   }
 
   // #405: the ONE per-run LLM-call ceiling (default 5000). The caller
-  // resolves `nightlyLlmCallBudget` from config (consolidateMaxLlmCalls is a
-  // deprecated alias — see resolveNightlyLlmCallBudget) and passes it here.
+  // resolves `nightlyLlmCallBudget` from config (see
+  // resolveNightlyLlmCallBudget) and passes it here.
   const budget = new BudgetTracker(budgetMaxCalls ?? DEFAULT_NIGHTLY_LLM_CALL_BUDGET);
   console.log(`[hicortex] Consolidation LLM call budget: ${budget.maxCalls} calls`);
 

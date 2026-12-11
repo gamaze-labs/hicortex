@@ -45,6 +45,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { fetchNoRedirect } from "./request.js";
 import { loadState, updateState } from "./state.js";
 
 export const TELEMETRY_URL = "https://hicortex.gamaze.com/api/telemetry";
@@ -117,7 +118,7 @@ export interface TelemetryPayload {
   tokens_this_run?: number;
   /**
    * True when the per-tenant consolidation budget (`nightlyLlmCallBudget`,
-   * #405 — formerly consolidateMaxLlmCalls)
+   * #405)
    * was exhausted this run (#255) — LLM-bound stages deferred remaining work.
    * A quality-degradation signal concentrated on heavy users; absent on a
    * pre-#255 ping, a capture-only/no-LLM/throttled/skipped run, or when the
@@ -195,7 +196,7 @@ export async function sendTelemetry(
   serverUrl: string = TELEMETRY_URL,
 ): Promise<void> {
   try {
-    await fetch(serverUrl, {
+    await fetchNoRedirect(serverUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),

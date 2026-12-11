@@ -34,8 +34,16 @@
  *              history --rollback <row>  Undo one rewrite + un-absorb triggers
  *   status     Show config, DB stats, adapter status
  *   uninstall  Clean removal of CC integration
+ *   exclude    Folders and agents never part of memory (#669): list, add,
+ *              remove — nothing under an excluded folder leaves its machine
  *   space      Manage spaces — private memory pools (#642): list, assign,
  *              unassign, or `space <name>` inside a workspace (one command)
+ *   license    The licence path's commands (#688): key <hck-…> enters a key
+ *              (probe first, the switch only on a verified reply; --clear
+ *              removes it), accept records the licence acceptance, show
+ *              prints the current license, import installs a signed license
+ *              offline, check-in asks for a signed reply now (the old `lease`
+ *              word remains as a hidden alias)
  */
 
 import { readFileSync } from "node:fs";
@@ -65,6 +73,23 @@ switch (command) {
     // configured. The exit code tells the truth: 0 healthy, 1 a required
     // check failed, 2 degraded (a warning). exitCode, not exit(): an agent
     // reads the report through a pipe and process.exit() can truncate it.
+    // #758: --keep-files beside-database|home is the ONE repair the doctor
+    // names (the files-beside-the-database fix); an unknown value is refused
+    // with the two allowed ones. It is an action, not a diagnosis: the fix
+    // runs and the checks do not.
+    const keepIdx = process.argv.indexOf("--keep-files");
+    if (keepIdx !== -1) {
+      const choice = process.argv[keepIdx + 1];
+      import("./doctor.js").then(({ runDoctorKeepFiles }) => {
+        runDoctorKeepFiles(choice).then((code) => {
+          if (code !== 0) process.exitCode = code;
+        }).catch((err: unknown) => {
+          console.error("[hicortex] Doctor failed:", err);
+          process.exit(1);
+        });
+      });
+      break;
+    }
     const json = process.argv.includes("--json");
     import("./doctor.js").then(({ runDoctor }) => {
       runDoctor({ json }).then((code) => {
@@ -554,6 +579,25 @@ switch (command) {
     break;
   }
 
+  case "exclude": {
+    // #669: the excluded list — folders and agents that are never part of
+    // memory. The same API the console will drive, over HTTP in both modes
+    // (like `space`); the runner owns resolution, the authed fetch and the
+    // wording, this stays thin.
+    const args = process.argv.slice(3);
+    import("./exclude-cli.js").then(({ runExcludeCommand, ExcludeCliError }) => {
+      runExcludeCommand(args).catch((err) => {
+        if (err instanceof ExcludeCliError) console.error(err.message);
+        else console.error("[hicortex] exclude command failed:", err instanceof Error ? err.message : err);
+        process.exit(1);
+      });
+    }).catch((err) => {
+      console.error("[hicortex] exclude command failed:", err);
+      process.exit(1);
+    });
+    break;
+  }
+
   case "sweep-volatile": {
     // One-shot store sweep of volatile GH-status/version rows (#489,
     // deliverable iii): reuses the distill path's deterministic gate over the
@@ -683,6 +727,44 @@ switch (command) {
     break;
   }
 
+  case "lease": {
+    // #688 step 4 (PR N): the HIDDEN alias over the license family — the
+    // same runner, the same exit table, and the word itself in no help text
+    // and no output. Kept as its own case (not folded into resolveCommandAlias)
+    // so the alias module stays the one file that owns it.
+    const args = process.argv.slice(3);
+    import("./lease-cli.js").then(({ runLeaseCommand, LeaseCliError }) => {
+      runLeaseCommand(args).then((code) => {
+        if (code !== 0) process.exitCode = code;
+      }).catch((err) => {
+        if (err instanceof LeaseCliError) console.error(err.message);
+        else console.error("[hicortex] license command failed:", err instanceof Error ? err.message : err);
+        process.exit(1);
+      });
+    });
+    break;
+  }
+
+  case "license": {
+    // #688 step 4 (PR M): the `license` family starts with `check-in` — one
+    // attempt by hand, the same single attempt the daemon's daily timer
+    // makes. The exit codes are a script's contract: 0 a verified reply was
+    // applied, 1 no attempt was made, 2 a verified refusal, 3 no verified
+    // reply. The runner owns the attempt and its wording
+    // (checkin-client.ts); this stays thin.
+    const args = process.argv.slice(3);
+    import("./license-cli.js").then(({ runLicenseCommand, LicenseCliError }) => {
+      runLicenseCommand(args).then((code) => {
+        if (code !== 0) process.exitCode = code;
+      }).catch((err) => {
+        if (err instanceof LicenseCliError) console.error(err.message);
+        else console.error("[hicortex] license command failed:", err instanceof Error ? err.message : err);
+        process.exit(1);
+      });
+    });
+    break;
+  }
+
   case "telemetry": {
     // Transparency surface: reports what anonymous telemetry sends. Read-only
     // by design — opting out is a deliberate config/env edit (0.15.1).
@@ -700,6 +782,20 @@ switch (command) {
       runStatus().catch((err) => {
         console.error("[hicortex] Status failed:", err);
         process.exit(1);
+      });
+    });
+    break;
+
+  case "stay-on-029":
+    // #799: the way back to the newest 0.29.x. ONE call into the ONE
+    // exported function (runStayOn029) — the command itself does nothing
+    // the function does not do (pinned by test).
+    import("./stay-on-029.js").then(({ runStayOn029 }) => {
+      runStayOn029().then((code) => {
+        if (code !== 0) process.exitCode = code;
+      }).catch((err: unknown) => {
+        console.error("[hicortex] stay-on-029 failed:", err);
+        process.exitCode = 1;
       });
     });
     break;
@@ -813,6 +909,11 @@ Commands:
                     space assign <agent> <space>     add an agent to a space (applies live)
                     space unassign <agent> <space>   remove an agent (it drops to shared-only)
                     space <name>                     inside a workspace: assign it in one command
+  exclude         Folders and agents that are never part of memory (#669)
+                    exclude list                     what is excluded
+                    exclude add <folder>             nothing under <folder> is captured (applies live)
+                    exclude add --agent <id>         nothing from this agent is captured
+                    exclude remove <folder>|--agent <id>   undo it
   history         Show a memory's rewrite history, or roll one back (server mode)
                   history <id>                List rewrite events (read-only)
                   history --rollback <row>    Undo one rewrite + un-absorb its triggers

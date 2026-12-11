@@ -28,13 +28,14 @@
  */
 
 import { hicortexHome } from "./paths.js";
+import { fetchNoRedirect } from "./request.js";
 import { writeLocalhostBypassMarker } from "./localhost-bypass.js";
 // A separate import line on purpose: the localhost-bypass unit test pins the
 // line above as the marker-wiring guard.
 import { localhostBypassMarkerPath } from "./localhost-bypass.js";
 import { sendLifecycleEvent } from "./telemetry.js";
-import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, statSync, symlinkSync, rmSync, renameSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, statSync, symlinkSync, rmSync, renameSync, readlinkSync, chownSync, unlinkSync } from "node:fs";
+import { join, dirname, basename, isAbsolute, resolve } from "node:path";
 import { homedir, platform, arch } from "node:os";
 import { execSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -54,6 +55,8 @@ import { DEFAULT_FIRST_RUN_LOOKBACK_DAYS } from "./calibration.js";
 import { resolveNightlyTimeBudgetMinutes } from "./run-deadline.js";
 import { sanitizeAgentId } from "./identity-store.js";
 import { DEFAULT_BIND_HOST, DEFAULT_SERVER_PORT } from "./server-defaults.js";
+import { acceptLicense, acceptancePointerLine, installerAcceptanceLine, licenseAcceptedRecord } from "./license-acceptance.js";
+import { ensureHomeCreatedRecord, installationExists } from "./home-record.js";
 import {
   HARNESS_IDS,
   OPENCLAW_INSTALL_COMMAND,
@@ -773,11 +776,16 @@ export function setupHermes(
     return localDefaults.includes(nv) || nv === normalizedPrevious;
   };
 
-  const configPath = join(pluginsDir, "config.json");
+  // NOTE (#688 step 4, PR M): this is the HERMES plugin's own config file —
+  // deliberately NOT routed through init's owner-only config writer (it is
+  // another app's file and holds no secrets by design), so it keeps a
+  // distinct variable name and the package's own config.json write primitive
+  // stays the only `configPath` writer in this module.
+  const pluginConfigPath = join(pluginsDir, "config.json");
   let config: Record<string, unknown> = {};
-  if (existsSync(configPath)) {
+  if (existsSync(pluginConfigPath)) {
     try {
-      config = loadConfigStrict(configPath).config;
+      config = loadConfigStrict(pluginConfigPath).config;
     } catch {
       // Corrupt/unreadable plugin config: REPLACE (this file holds no secrets
       // by design — only URL/knobs; reset to defaults) — loudly, never
@@ -798,8 +806,8 @@ export function setupHermes(
     console.log("    Edit ~/.hermes/plugins/hicortex/config.json if that is not what you want.");
   }
   try {
-    writeFileSync(configPath, JSON.stringify(config, null, 2));
-    written.push(configPath);
+    writeFileSync(pluginConfigPath, JSON.stringify(config, null, 2));
+    written.push(pluginConfigPath);
     console.log(keptExistingUrl ? `  ℹ Plugin config stays on ${config.hicortex_url}` : `  ✓ Plugin config → ${config.hicortex_url}`);
   } catch (e) {
     console.log(`  ⚠ Could not write plugin config (${e instanceof Error ? e.message : e}) — Hermes setup skipped config pre-fill`);
@@ -1126,6 +1134,23 @@ async function promptModelDecision(): Promise<ModelDecision> {
 }
 
 /**
+ * The terminal flow's license-key question (#688 step 4, PR N) — the plan's
+ * own question, asked after the mode it depends on (the terminal flow is
+ * server mode; a client's server holds the key). OPTIONAL with no default:
+ * Enter or end-of-input skips it. Non-interactive stdin never sees it — a
+ * piped answer must not become a key, the same discipline the model question
+ * has. The answer is NOT validated here: the entry flow refuses a bad shape
+ * itself and the install completes either way.
+ */
+async function promptLicenseKey(): Promise<string | undefined> {
+  if (!process.stdin.isTTY) return undefined;
+  const answer = await ask("\n  Paste a Hicortex license key (optional — Enter to skip): ");
+  if (answer === NO_ANSWER) return undefined;
+  const key = answer.trim();
+  return key === "" ? undefined : key;
+}
+
+/**
  * Detect or ask for LLM config and persist to ~/.hicortex/config.json.
  * The daemon can't inherit shell env vars, so we persist here.
  * LLM choice is always user-controlled: candidates are detected and presented
@@ -1187,7 +1212,95 @@ function detectOllamaModels(): Array<{ name: string; sizeGb: number }> {
 
 function saveConfig(configPath: string, config: Record<string, unknown>): void {
   mkdirSync(HICORTEX_HOME, { recursive: true });
-  writeFileSync(configPath, JSON.stringify(config, null, 2));
+  writeConfigJsonPrivate(configPath, JSON.stringify(config, null, 2));
+}
+
+/**
+ * Write the package's own config.json OWNER-ONLY and ATOMICALLY (#688 step 4,
+ * PR M; rebuilt in fix round 1, finding D): a fresh temporary file — mode
+ * 0600 (or a STRICTER mode the target already had; owner-only is the floor,
+ * never looser) with a name unique to the write — renamed over the REAL
+ * target. The file holds the installation's auth token and its licence key,
+ * so the new content must never exist inside a wider-mode file, not even for
+ * the instant between two calls (the in-place-write-then-chmod this replaced
+ * left that window open), and a crash must never leave a half-written file.
+ * The rename replaces the inode, which is also what tightens a loosened
+ * file: the old, wider inode simply stops being the configuration.
+ *
+ * A config.json kept as a SYMBOLIC LINK stays a link (fix round 1, addendum
+ * D1 — a dot-files repository must not silently lose it): the real path is
+ * resolved first and the temporary file lands beside the REAL target, so a
+ * link is written THROUGH, atomically, at what it points to. A dangling link
+ * gets its target created; a path that cannot be resolved at all fails
+ * loudly and writes nothing. (The lease store's writer deliberately keeps
+ * the OPPOSITE rule — a link planted at lease.json is replaced, never
+ * written through — because that file is the service's own store, not a
+ * hand-managed one.) This is the ONE write primitive for the configuration
+ * file — every writer in this module routes through it (a source-scan test
+ * pins that), which closes the permissions asymmetry the lease store's
+ * import path used to record. Exported for testability (the repo's pattern).
+ */
+export function writeConfigJsonPrivate(configPath: string, json: string): void {
+  const realPath = resolveConfigTarget(configPath);
+  mkdirSync(dirname(realPath), { recursive: true });
+  // What the file had: a mode stricter than owner-only is KEPT; owner and
+  // group are restored best effort (a refusal is ignored — the process may
+  // not be permitted).
+  let mode = 0o600;
+  let owner: { uid: number; gid: number } | null = null;
+  try {
+    const existing = statSync(realPath);
+    const existingMode = existing.mode & 0o777;
+    if ((existingMode & 0o177) === 0 && (existingMode & 0o600) !== 0o600) mode = existingMode;
+    owner = { uid: existing.uid, gid: existing.gid };
+  } catch {
+    /* absent — a fresh owner-only file */
+  }
+  const tmp = join(dirname(realPath), `.${basename(realPath)}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`);
+  try {
+    writeFileSync(tmp, json, { mode });
+    renameSync(tmp, realPath);
+    if (owner !== null) {
+      try {
+        chownSync(realPath, owner.uid, owner.gid);
+      } catch {
+        /* best effort — not permitted is not fatal */
+      }
+    }
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* already gone */
+    }
+    throw err;
+  }
+}
+
+/** The REAL target of a configuration path: symbolic links are resolved
+ *  (a link stays a link — the write lands on what it points to), a path
+ *  that is not a link is itself, and a chain that cannot be resolved fails
+ *  loudly with nothing written. */
+function resolveConfigTarget(configPath: string): string {
+  let current = configPath;
+  for (let hops = 0; hops < 10; hops++) {
+    let link: string;
+    try {
+      link = readlinkSync(current);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      // Not a link (EINVAL) — this IS the real path. Nothing here yet
+      // (ENOENT) — a plain future file (or the dangling end of a link).
+      if (code === "EINVAL" || code === "ENOENT") return current;
+      throw new Error(
+        `the configuration path ${configPath} cannot be resolved (${err instanceof Error ? err.message : String(err)}) — nothing was written`,
+      );
+    }
+    current = isAbsolute(link) ? link : resolve(dirname(current), link);
+  }
+  throw new Error(
+    `the configuration path ${configPath} resolves through too many symbolic links — nothing was written`,
+  );
 }
 
 /**
@@ -1379,7 +1492,7 @@ export function persistAuthToken(configPath: string): { token: string; generated
   const token = generateAuthToken();
   config.authToken = token;
   mkdirSync(HICORTEX_HOME, { recursive: true });
-  writeFileSync(configPath, JSON.stringify(config, null, 2));
+  writeConfigJsonPrivate(configPath, JSON.stringify(config, null, 2));
   return { token, generated: true };
 }
 
@@ -1492,7 +1605,7 @@ export function writeAgentNameConfig(configPath: string, value: string): void {
   const { config } = loadConfigStrict(configPath);
   config.agentName = value;
   mkdirSync(HICORTEX_HOME, { recursive: true });
-  writeFileSync(configPath, JSON.stringify(config, null, 2));
+  writeConfigJsonPrivate(configPath, JSON.stringify(config, null, 2));
 }
 
 /** Read config.json, delete any `agentName` key, write it back (server path).
@@ -1504,7 +1617,7 @@ function clearAgentNameConfig(configPath: string): void {
   if (!("agentName" in config)) return;
   delete config.agentName;
   mkdirSync(HICORTEX_HOME, { recursive: true });
-  writeFileSync(configPath, JSON.stringify(config, null, 2));
+  writeConfigJsonPrivate(configPath, JSON.stringify(config, null, 2));
 }
 
 /**
@@ -1616,7 +1729,7 @@ export function scaffoldDefaultDomains(configPath: string): { scaffolded: boolea
 
   config.domains = GENERIC_DEFAULT_DOMAINS;
   mkdirSync(dirname(configPath), { recursive: true });
-  writeFileSync(configPath, JSON.stringify(config, null, 2));
+  writeConfigJsonPrivate(configPath, JSON.stringify(config, null, 2));
 
   const names = GENERIC_DEFAULT_DOMAINS.map((d) => d.name).join(", ");
   console.log(`  ✓ Memory domains scaffolded in ${configPath}`);
@@ -1695,9 +1808,14 @@ function printBindDisclosure(indent: string): void {
  * `files` are the unit files written (they are written even when the enable
  * fails — a PATH fix + reload recovers without re-init), for the RESULT block.
  */
-type UnitInstallResult = { ok: true; files: string[] } | { ok: false; manualCommand: string; files: string[] };
+/** One supervisor-install outcome — exported for `stay-on-029` (#799), which
+ *  regenerates the daemon's spec through this installer's own functions. */
+export type UnitInstallResult = { ok: true; files: string[] } | { ok: false; manualCommand: string; files: string[] };
 
-function installDaemon(): UnitInstallResult {
+/** Install (or reinstall) the daemon's supervisor unit — exported for
+ *  `stay-on-029` (#799): returning to the 0.29 line must regenerate the
+ *  daemon's ExecStart, and this is the one writer. */
+export function installDaemon(): UnitInstallResult {
   const os = platform();
   const binaryArgs = resolveBinaryArgs();
   // #276: verify the supervisor can actually run (node resolvable on the
@@ -1745,7 +1863,11 @@ export function isEphemeralNpxPath(binPath: string): boolean {
  * ephemeral, so we emit the durable `npx -y <spec>` form instead. This is the
  * standard client path (`npx … init`), where the fix matters most.
  */
-function resolveBinaryArgs(): string[] {
+/** The args the supervisor units run (`[binary]` or `[npx, -y, spec]`) —
+ *  exported for `stay-on-029` (#799), whose verification must expect what
+ *  the installer would actually write (a global-binary install's units name
+ *  the binary, not a package spec). */
+export function resolveBinaryArgs(): string[] {
   try {
     const bin = execSync("which hicortex", { encoding: "utf-8" }).trim();
     if (bin && !isEphemeralNpxPath(bin)) return [bin];
@@ -2083,6 +2205,14 @@ export async function runInit(
     clients?: string;
   } = {}
 ): Promise<number> {
+  // #688 step 4 (PR N; the definition is addendum 5's, ruling M): read
+  // before anything below can create anything — the records' condition is
+  // "this run created the installation", and the repair path's marker write
+  // creates files. The test is the three installation FILES, not the
+  // directory: an installation made into a directory that exists but is
+  // empty — a mounted volume — is still created by the run that fills it,
+  // and a home with a malformed configuration being repaired existed.
+  const homeExistedAtStart = installationExists(HICORTEX_HOME);
   // --repair-config: quarantine a malformed config.json BEFORE any writer runs,
   // so the strict loaders see ENOENT and rebuild instead of throwing. Must come
   // first — every writer downstream loads through loadConfigStrict.
@@ -2222,17 +2352,20 @@ export async function runInit(
 
   // Phase 3: Execute. The model question is the terminal's own (the numbered
   // menu), asked exactly where it always was; the decision then rides into
-  // the shared install steps, which write it and print the outcome. Claude
-  // Desktop is asked inside the steps, after the batch actions — today's
-  // position — through the callback.
+  // the shared install steps, which write it and print the outcome. The key
+  // question rides beside it (the plan's own order: right after the mode).
+  // Claude Desktop is asked inside the steps, after the batch actions —
+  // today's position — through the callback.
   const model = await promptModelDecision();
+  const licenseKey = await promptLicenseKey();
   const outcome = await executeInstall(
-    { mode: "server", serverUrl, model, harnesses, claudeDesktop: false },
+    { mode: "server", serverUrl, licenseKey, model, harnesses, claudeDesktop: false },
     installFacts(d),
     {
       revealToken: true,
       agentName: options.agentName,
       askClaudeDesktop: (url, token) => setupClaudeDesktop(url, token),
+      homeExistedAtStart,
     },
   );
   // An aborted run printed its error and stopped (an invalid --agent-name):
@@ -2366,6 +2499,14 @@ interface ExecuteOptions {
    * `claudeDesktop` answer decides.
    */
   askClaudeDesktop?: (serverUrl: string, authToken: string) => Promise<boolean>;
+  /**
+   * #688 step 4 (addendum 5): whether an installation already existed when
+   * the COMMAND started (`installationExists` — the three files, not the
+   * directory). Both terminal flows capture it before anything can write or
+   * quarantine; omitted → the steps measure at their own start (the client
+   * flow, which writes nothing first).
+   */
+  homeExistedAtStart?: boolean;
 }
 
 /**
@@ -2387,6 +2528,33 @@ async function executeInstall(resolved: ResolvedInstall, facts: InstallFacts, op
   const failed: string[] = [];
   const connections: HarnessConnection[] = [];
   const notes: string[] = [];
+  // #688 step 4 (PR N): the licence acceptance's one condition — THIS run
+  // created the installation (addendum 5's definition: none of the three
+  // files existed when the command started). Re-running the installer over
+  // an existing home (the documented way to reconfigure) prints the
+  // by-installing line and writes no record; a fresh home gets the record
+  // as part of being installed. (opts.homeExistedAtStart is the terminal
+  // flow's own answer, captured before its --repair-config path can
+  // quarantine anything.)
+  const createdHome = opts.homeExistedAtStart !== undefined ? !opts.homeExistedAtStart : !installationExists(HICORTEX_HOME);
+  // #688 step 4 (PR T, fix round 1 addendum 4): the creation record is the
+  // FIRST write an install makes to a home it created — ahead of the
+  // configuration, ahead of the daemon. THE ORDER INVARIANT: whenever a
+  // configuration file appears in a home, its creation record is already
+  // there — on the release that brings the limits, the daemon's boot lays
+  // the transition record before the database is opened, and a NEW home must
+  // not be read as "an installation that existed before" (a configuration
+  // file, no creation record) in the window between the two writes. (If a
+  // later step of the install fails, the record stays and the next run over
+  // that home completes it — the home was still created by the installer.)
+  // A write that cannot land is a NOTE, not a failure: the installation
+  // itself is complete.
+  if (createdHome) {
+    const created = ensureHomeCreatedRecord(HICORTEX_HOME, new Date(), pkgVersion());
+    if (!created.wrote) {
+      notes.push("The home's creation record could not be written — this install counts as pre-existing at the release that brings the limits.");
+    }
+  }
   const chosen = new Set(resolved.harnesses);
   const cc = chosen.has("claude-code");
   const note = (id: HarnessId, lines: string[]): void => {
@@ -2759,6 +2927,35 @@ async function executeInstall(resolved: ResolvedInstall, facts: InstallFacts, op
     if (cc) note("claude-code", ccLines);
   }
 
+  // #688 step 4 (PR N) — the licence acceptance and the installer's key
+  // answer, in the shared tail so both flows get them identically. The
+  // by-installing line rides the notes (the terminal flow prints them, `init
+  // apply` renders them in the RESULT block); the record is written ONLY when
+  // this run created the home. The key answer runs the same probe-first flow
+  // the command runs — through a dynamic import, because the command family
+  // imports this module's configuration writer — and NEVER fails the install:
+  // a refused or failed key is one more line in the summary.
+  // The by-installing line is the acceptance of a NEW installation only: it
+  // is printed under exactly the condition that records the acceptance (this
+  // run created the home). A re-run over an existing home records nothing and
+  // claims no acceptance: when it has not accepted, it prints the pointer to
+  // `hicortex license accept` / the console / `hicortex stay-on-029`.
+  if (createdHome) {
+    notes.push(installerAcceptanceLine());
+    acceptLicense(HICORTEX_HOME, new Date());
+  } else if (licenseAcceptedRecord(HICORTEX_HOME) === null) {
+    notes.push(acceptancePointerLine());
+  }
+  if (resolved.mode === "server" && resolved.licenseKey !== undefined) {
+    try {
+      const { runInstallerKeyEntry } = await import("./license-cli.js");
+      const entry = await runInstallerKeyEntry(HICORTEX_HOME, resolved.licenseKey);
+      for (const line of entry.lines) notes.push(`License key: ${line}`);
+    } catch (err) {
+      notes.push(`License key: the entry could not run (${err instanceof Error ? err.message : String(err)}) — the installation completed; run hicortex license key <key> again.`);
+    }
+  }
+
   // The summary + the install ping are the same in both flows. #714: a client
   // whose capture timer failed to enable gets the same INCOMPLETE summary
   // (and exit 1) as a server whose nightly timer did — a client with no
@@ -2900,6 +3097,11 @@ const RERUN_PLAN_HINT =
  * error such as an invalid --agent-name); 2 = answers invalid.
  */
 export async function runApply(options: ApplyOptions): Promise<number> {
+  // #688 step 4 (addendum 5): captured at COMMAND START, before the repair
+  // path below can quarantine a malformed configuration — a repaired home
+  // is an existing home, and the records must not see the quarantine's
+  // aftermath as a home that never was.
+  const homeExistedAtStart = installationExists(HICORTEX_HOME);
   // 1. The answers: the file (or stdin), then the flags over it.
   const file = await readAnswers(options.answers);
   const printProblems = (problems: Problem[]): void => {
@@ -2997,7 +3199,7 @@ export async function runApply(options: ApplyOptions): Promise<number> {
       resolved.token = auth.authToken;
     }
 
-    const outcome = await executeInstall(resolved, facts, { revealToken: false, agentName: options.agentName });
+    const outcome = await executeInstall(resolved, facts, { revealToken: false, agentName: options.agentName, homeExistedAtStart });
     printOutcome(outcome);
     return outcome.failed.length > 0 ? 1 : 0;
   };
@@ -3050,7 +3252,8 @@ async function resolveClientToken(options: { tokenFile?: string; tokenStdin?: bo
 
 /** POST /ingest with the bearer: 401 → rejected (printed); anything else → verified. */
 async function verifyClientToken(serverUrl: string, authToken: string): Promise<boolean> {
-  const verify = await fetch(`${serverUrl}/ingest`, {
+  // #752: the bearer rides the header and the probe body — a redirect is refused.
+  const verify = await fetchNoRedirect(`${serverUrl}/ingest`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -3058,7 +3261,7 @@ async function verifyClientToken(serverUrl: string, authToken: string): Promise<
     },
     body: JSON.stringify({ content: "" }),
     signal: AbortSignal.timeout(5000),
-  });
+  }, { base: serverUrl });
   if (verify.status === 401) {
     console.error("  ✗ Auth token rejected by server.");
     return false;
@@ -3104,12 +3307,13 @@ async function resolveClientAuth(serverUrl: string, suppliedToken: string | unde
     if (!(await verifyClientToken(serverUrl, authToken))) return { ok: false, reason: "token-rejected" };
   } else {
     try {
-      const probe = await fetch(`${serverUrl}/ingest`, {
+      // #752: a redirect is refused (the token check's probe post).
+      const probe = await fetchNoRedirect(`${serverUrl}/ingest`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ content: "" }),
         signal: AbortSignal.timeout(5000),
-      });
+      }, { base: serverUrl });
       if (probe.status === 401) {
         // Server requires a token — ask the user where to get it
         console.log("\n  Server requires an auth token.");

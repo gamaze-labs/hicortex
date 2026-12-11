@@ -79,7 +79,7 @@ export interface TranscriptBatch {
  * intentionally NOT applied to the Hermes reader (which lets the 200-char
  * content gate decide, so short dense sessions aren't dropped on count).
  */
-export const MIN_TRANSCRIPT_ENTRIES = 4;
+const MIN_TRANSCRIPT_ENTRIES = 4;
 
 const CC_PROJECTS_DIR = join(homedir(), ".claude", "projects");
 

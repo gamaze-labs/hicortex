@@ -40,6 +40,7 @@ import { hicortexHome } from "./paths.js";
 import { loadConfigStrict, persistConfigUpdates } from "./init.js";
 import { readStringConfig } from "./config-read.js";
 import { resolveConfig } from "./learnings-identity.js";
+import { fetchNoRedirect } from "./request.js";
 
 /**
  * The workspace confidentiality marker's filename (#609): a one-line file at
@@ -137,7 +138,7 @@ function defaultMarkerKeyTransport(): MarkerKeyTransport | null {
     async get() {
       let resp: Response;
       try {
-        resp = await fetch(url, { headers, signal: AbortSignal.timeout(MARKER_KEY_TIMEOUT_MS) });
+        resp = await fetchNoRedirect(url, { headers, signal: AbortSignal.timeout(MARKER_KEY_TIMEOUT_MS) }, { base: cfg.serverUrl });
       } catch (e) {
         throw new Error(`could not reach ${cfg.serverUrl} (${e instanceof Error ? e.message : String(e)})`);
       }
@@ -169,12 +170,12 @@ function defaultMarkerKeyTransport(): MarkerKeyTransport | null {
     async put(key: string) {
       let resp: Response;
       try {
-        resp = await fetch(url, {
+        resp = await fetchNoRedirect(url, {
           method: "PUT",
           headers,
           body: JSON.stringify({ key }),
           signal: AbortSignal.timeout(MARKER_KEY_TIMEOUT_MS),
-        });
+        }, { base: cfg.serverUrl });
       } catch (e) {
         throw new Error(
           `[hicortex] confidential: could not reach ${cfg.serverUrl} to set the marker key ` +
