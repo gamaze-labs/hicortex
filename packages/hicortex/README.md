@@ -1,6 +1,6 @@
 # @gamaze/hicortex — Shared Fleet Memory for AI Agents
 
-<img src="https://raw.githubusercontent.com/gamaze-labs/hicortex/main/docs/dashboard-composition.png" alt="Hicortex dashboard — live screenshot: memory-type composition" width="800">
+<img src="https://raw.githubusercontent.com/gamaze-labs/hicortex/main/docs/dashboard-composition.png" alt="The Hicortex console: agents, memory precision, nightly analytics and the brain map" width="800">
 
 **Many agents. One shared memory. Wisdom compounds.**
 
